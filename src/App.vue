@@ -46,6 +46,25 @@ const APP_AUTHOR = "Zzbazinga";
 const SFTP_CHUNK_SIZE = 1024 * 1024;
 const LATEST_RELEASE_URL = "https://api.github.com/repos/zxkbazinga/apex-term/releases/latest";
 const DISMISSED_UPDATE_VERSION_KEY = "apex-dismissed-update-version";
+const HOST_KEY_CONFIRM_PATTERN = /HOST_KEY_CONFIRM:(SHA256:[A-Za-z0-9+/=]+)/;
+const HOST_KEY_CHANGED_PATTERN = /HOST_KEY_CHANGED:(SHA256:[A-Za-z0-9+/=]+)/;
+
+// localStorage 在隐私模式、配额耗尽或 WebView 限制下可能直接抛异常。
+// 统一收口，避免顶层读取失败导致整个应用白屏。
+function storageGet(key: string): string | null {
+  try { return localStorage.getItem(key); } catch (error) { console.error(`读取本地设置 ${key} 失败：`, error); return null; }
+}
+function storageSet(key: string, value: string): boolean {
+  try { localStorage.setItem(key, value); return true; } catch (error) { console.error(`保存本地设置 ${key} 失败：`, error); return false; }
+}
+function storageRemove(key: string): void {
+  try { localStorage.removeItem(key); } catch (error) { console.error(`删除本地设置 ${key} 失败：`, error); }
+}
+function clampStoredNumber(value: string | null, fallback: number, min: number, max: number): number {
+  if (value === null || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+}
 
 const profiles = ref<HostProfile[]>([]);
 const connectionStates = reactive<Record<string, ConnectionState>>({});
@@ -70,15 +89,15 @@ const appearanceOptions: { id: AppearanceMode; label: string }[] = [
   { id: "dark", label: "深色" },
   { id: "system", label: "跟随系统" },
 ];
-const savedTheme = localStorage.getItem("apex-theme") as ThemeName | null;
+const savedTheme = storageGet("apex-theme") as ThemeName | null;
 const themeMigrationKey = "apex-theme-homebrew-default-v2";
-const migrateLegacyTheme = !localStorage.getItem(themeMigrationKey);
+const migrateLegacyTheme = !storageGet(themeMigrationKey);
 if (migrateLegacyTheme) {
-  if (savedTheme === "graphite") localStorage.setItem("apex-theme", "homebrew");
-  localStorage.setItem(themeMigrationKey, "1");
+  if (savedTheme === "graphite") storageSet("apex-theme", "homebrew");
+  storageSet(themeMigrationKey, "1");
 }
 const theme = ref<ThemeName>(migrateLegacyTheme && savedTheme === "graphite" ? "homebrew" : availableThemes.some((item) => item.id === savedTheme) ? savedTheme! : "homebrew");
-const savedAppearance = localStorage.getItem("apex-appearance");
+const savedAppearance = storageGet("apex-appearance");
 const appearanceMode = ref<AppearanceMode>(
   savedAppearance === "light" || savedAppearance === "system" ? savedAppearance : "dark",
 );
@@ -92,11 +111,11 @@ const resolvedAppearance = computed(() => {
 const isMacOS = navigator.platform.toLowerCase().includes("mac");
 const isWindowsOS = navigator.platform.toLowerCase().includes("win");
 const defaultFontFamily = isMacOS ? "MesloLGS NF" : "DejaVu Sans Mono";
-const savedFontFamily = localStorage.getItem("apex-font");
+const savedFontFamily = storageGet("apex-font");
 const fontFamily = ref(!savedFontFamily || (isMacOS && savedFontFamily === "Cascadia Code") ? defaultFontFamily : savedFontFamily);
-const fontSize = ref(Number(localStorage.getItem("apex-font-size") || 14));
-const wallpaper = ref(localStorage.getItem("apex-wallpaper") || "");
-const wallpaperTransparency = ref(Math.min(80, Math.max(0, Number(localStorage.getItem("apex-wallpaper-transparency") || 30))));
+const fontSize = ref(clampStoredNumber(storageGet("apex-font-size"), 14, 8, 32));
+const wallpaper = ref(storageGet("apex-wallpaper") || "");
+const wallpaperTransparency = ref(clampStoredNumber(storageGet("apex-wallpaper-transparency"), 30, 0, 80));
 const wallpaperError = ref("");
 const wallpaperInput = ref<HTMLInputElement | null>(null);
 const search = ref("");
@@ -115,6 +134,8 @@ const updateToastVisible = ref(false);
 type AuthInput = { authMethod: AuthMethod; password: string; privateKey: string; passphrase: string };
 const hostTrustRequest = ref<({ sessionId: string; profile: HostProfile; fingerprint: string; knownFingerprint?: string } & AuthInput) | null>(null);
 const sftpOpen = ref(false);
+// SFTP 面板绑定到打开它时的会话，避免切换标签后把文件操作发到另一台主机。
+const sftpSessionId = ref<string | null>(null);
 const sftpPath = ref(".");
 const sftpEntries = ref<SftpEntry[]>([]);
 const sftpLoading = ref(false);
@@ -188,6 +209,17 @@ async function storeCredential(profile: HostProfile, input: AuthInput): Promise<
     if (!input.password) throw new Error("请输入 SSH 密码");
     await invoke("credential_store", { profileId: profile.id, password: input.password });
   }
+  // 切换认证方式后，另一种方式的凭据不应继续留在系统凭据管理器中。
+  const staleKeys = input.authMethod === "privateKey"
+    ? [profile.id]
+    : [credentialKeyFor(profile.id, "privateKey"), credentialKeyFor(profile.id, "passphrase")];
+  for (const key of staleKeys) {
+    try {
+      await invoke("credential_delete", { profileId: key });
+    } catch (error) {
+      console.warn(`清理旧认证凭据 ${key} 失败：`, error);
+    }
+  }
   credentialCache.set(profile.id, { ...input });
 }
 let resolveHostTrust: (() => void) | undefined;
@@ -240,6 +272,11 @@ function handleApplicationShortcut(event: KeyboardEvent) {
     return;
   }
   if (key === "r" && runtimeAvailable.value && activeSession.value) {
+    // 输入框、弹窗中的 Cmd/Ctrl+R 不应触发终端重连，也不应吞掉默认行为。
+    const target = event.target;
+    const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLElement && target.isContentEditable);
+    if (typing || isModalOpen.value || hostTrustRequest.value || aboutOpen.value) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     void reconnectActiveSession();
@@ -256,7 +293,7 @@ async function exitApplication() {
 
 async function syncNativeBackground() {
   if (!runtimeAvailable.value) return;
-  const color = resolvedAppearance.value === "dark" ? "#181a1d" : "#f4f4ef";
+  const color = resolvedAppearance.value === "dark" ? "#14181a" : "#f3f5f1";
   try {
     await Promise.all([
       getCurrentWindow().setBackgroundColor(color),
@@ -273,13 +310,30 @@ const filteredProfiles = computed(() => {
 });
 const activeState = computed(() => activeSession.value ? sessionStates[activeSession.value.id] : undefined);
 
-function loadProfiles() {
-  try { profiles.value = JSON.parse(localStorage.getItem("apex-hosts") || "[]"); } catch { profiles.value = []; }
+function isHostProfile(value: unknown): value is HostProfile {
+  if (!isRecord(value)) return false;
+  const port = Number(value.port);
+  return typeof value.id === "string" && typeof value.name === "string"
+    && typeof value.host === "string" && typeof value.username === "string"
+    && Number.isFinite(port) && port >= 0 && port <= 65535
+    && (value.fingerprint === undefined || typeof value.fingerprint === "string")
+    && (value.authMethod === undefined || value.authMethod === "password" || value.authMethod === "privateKey");
 }
-function setTheme(value: ThemeName) { theme.value = value; localStorage.setItem("apex-theme", value); }
-function setAppearanceMode(value: AppearanceMode) { appearanceMode.value = value; localStorage.setItem("apex-appearance", value); }
-function setFont(value: string) { fontFamily.value = value; localStorage.setItem("apex-font", value); }
-function setFontSize(value: number) { fontSize.value = value; localStorage.setItem("apex-font-size", String(value)); }
+function loadProfiles() {
+  const raw = storageGet("apex-hosts");
+  if (!raw) { profiles.value = []; return; }
+  try {
+    // 损坏或被篡改的本地数据不应让界面崩溃：只保留字段完整的主机资料。
+    const parsed: unknown = JSON.parse(raw);
+    profiles.value = Array.isArray(parsed) ? parsed.filter(isHostProfile) : [];
+  } catch {
+    profiles.value = [];
+  }
+}
+function setTheme(value: ThemeName) { theme.value = value; storageSet("apex-theme", value); }
+function setAppearanceMode(value: AppearanceMode) { appearanceMode.value = value; storageSet("apex-appearance", value); }
+function setFont(value: string) { fontFamily.value = value; storageSet("apex-font", value); }
+function setFontSize(value: number) { fontSize.value = clampStoredNumber(String(value), 14, 8, 32); storageSet("apex-font-size", String(fontSize.value)); }
 function parseVersion(value: string): [number, number, number] | null {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(value.trim());
   if (!match) return null;
@@ -397,22 +451,11 @@ async function checkForUpdatesAutomatically() {
   await checkForUpdates();
   const release = latestRelease.value;
   if (updateStatus.value !== "available" || !release) return;
-  try {
-    updateToastVisible.value = localStorage.getItem(DISMISSED_UPDATE_VERSION_KEY) !== release.version;
-  } catch (error) {
-    console.error("读取已忽略的更新版本失败：", error);
-    updateToastVisible.value = true;
-  }
+  updateToastVisible.value = storageGet(DISMISSED_UPDATE_VERSION_KEY) !== release.version;
 }
 function dismissUpdateToast() {
   const release = latestRelease.value;
-  if (release) {
-    try {
-      localStorage.setItem(DISMISSED_UPDATE_VERSION_KEY, release.version);
-    } catch (error) {
-      console.error("保存已忽略的更新版本失败：", error);
-    }
-  }
+  if (release) storageSet(DISMISSED_UPDATE_VERSION_KEY, release.version);
   updateToastVisible.value = false;
 }
 function openUpdateDetails() {
@@ -420,8 +463,8 @@ function openUpdateDetails() {
   aboutOpen.value = true;
 }
 function setWallpaperTransparency(value: number) {
-  wallpaperTransparency.value = value;
-  localStorage.setItem("apex-wallpaper-transparency", String(value));
+  wallpaperTransparency.value = clampStoredNumber(String(value), 30, 0, 80);
+  storageSet("apex-wallpaper-transparency", String(wallpaperTransparency.value));
 }
 function loadWallpaper(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -443,11 +486,10 @@ function loadWallpaper(event: Event) {
       wallpaperError.value = "无法读取所选图片。";
       return;
     }
-    try {
-      localStorage.setItem("apex-wallpaper", reader.result);
+    if (storageSet("apex-wallpaper", reader.result)) {
       wallpaper.value = reader.result;
-    } catch (error) {
-      wallpaperError.value = `保存背景图失败：${String(error)}`;
+    } else {
+      wallpaperError.value = "保存背景图失败：本地存储空间不足或不可用。";
     }
   };
   reader.onerror = () => {
@@ -456,11 +498,13 @@ function loadWallpaper(event: Event) {
   reader.readAsDataURL(file);
 }
 function clearWallpaper() {
-  localStorage.removeItem("apex-wallpaper");
+  storageRemove("apex-wallpaper");
   wallpaper.value = "";
   wallpaperError.value = "";
 }
-function persistProfiles() { localStorage.setItem("apex-hosts", JSON.stringify(profiles.value)); }
+function persistProfiles(): boolean {
+  return storageSet("apex-hosts", JSON.stringify(profiles.value));
+}
 function profileEndpoint(host: string, port: number | string) {
   return `${host.trim().toLowerCase()}:${Number(port)}`;
 }
@@ -514,6 +558,19 @@ function openSessionsList() {
   sessionsOpen.value = true;
 }
 
+function clearSensitiveInputs() {
+  profileForm.password = "";
+  profileForm.privateKey = "";
+  profileForm.passphrase = "";
+}
+function closeConnectionModal() {
+  isModalOpen.value = false;
+  // 关闭弹窗后不要把密码/私钥留在内存里的响应式表单中。
+  clearSensitiveInputs();
+  formError.value = "";
+  testError.value = "";
+  testFingerprintToTrust.value = "";
+}
 function openNewProfile() {
   sessionsOpen.value = false;
   editingProfileId.value = null;
@@ -562,9 +619,16 @@ async function confirmDeleteProfile() {
     }
   }
   credentialCache.delete(profile.id);
-  profiles.value = profiles.value.filter((item) => item.id !== profile.id);
+  const remaining = profiles.value.filter((item) => item.id !== profile.id);
+  profiles.value = remaining;
   delete connectionStates[profile.id];
-  persistProfiles();
+  if (!persistProfiles()) {
+    // 内存与磁盘保持一致，避免"删了但重启又出现"的静默失败。
+    profiles.value.push(profile);
+    profileDeleteError.value = "删除失败：主机资料无法写入本地存储，请检查存储空间后重试。";
+    profileDeleteLoading.value = false;
+    return;
+  }
   profileToDelete.value = null;
   profileDeleteLoading.value = false;
 }
@@ -650,12 +714,13 @@ async function testConnection(trustFingerprint = currentProfileFingerprint()) {
     testStatus.value = "连接成功，主机和认证信息有效。";
   } catch (error) {
     const message = String(error);
-    const unknownFingerprint = message.match(/HOST_KEY_CONFIRM:(SHA256:[a-fA-F0-9]+)/)?.[1];
+    const unknownFingerprint = message.match(HOST_KEY_CONFIRM_PATTERN)?.[1];
+    const changedFingerprint = message.match(HOST_KEY_CHANGED_PATTERN)?.[1];
     if (unknownFingerprint && !trustFingerprint) {
       testFingerprintToTrust.value = unknownFingerprint;
       testError.value = "";
-    } else if (message.startsWith("HOST_KEY_CHANGED:")) {
-      testError.value = `主机指纹与已信任值不一致，已拒绝连接：${message.slice("HOST_KEY_CHANGED:".length)}`;
+    } else if (changedFingerprint) {
+      testError.value = `主机指纹与已信任值不一致，已拒绝连接：${changedFingerprint}`;
     } else {
       testError.value = message.replace(/^Error:\s*/, "");
     }
@@ -689,17 +754,21 @@ function destroyTerminal(sessionId: string) {
   }
 }
 
+// 同一主机可能开多个页签，主机级状态要由所有相关会话共同决定，
+// 避免关闭其中一个页签后状态错误地停在 connected / connecting。
+function syncConnectionState(profileId: string) {
+  const related = sessions.value.filter((item) => item.profile.id === profileId);
+  if (related.some((item) => sessionStates[item.id] === "connected")) connectionStates[profileId] = "connected";
+  else if (related.some((item) => sessionStates[item.id] === "connecting")) connectionStates[profileId] = "connecting";
+  else connectionStates[profileId] = "disconnected";
+}
 function markSessionDisconnected(sessionId: string, reason?: string) {
   const session = sessions.value.find((item) => item.id === sessionId);
-  if (!session || sessionStates[sessionId] !== "connected") return;
+  // 连接过程中也可能收到结束事件（例如旧会话线程刚退出）。
+  // 只忽略已断开状态，否则会话会永久卡在 "connecting"。
+  if (!session || sessionStates[sessionId] === "disconnected") return;
   sessionStates[sessionId] = "disconnected";
-  if (!sessions.value.some((item) =>
-    item.id !== sessionId &&
-    item.profile.id === session.profile.id &&
-    sessionStates[item.id] === "connected"
-  )) {
-    connectionStates[session.profile.id] = "disconnected";
-  }
+  syncConnectionState(session.profile.id);
   if (reason) console.warn(`会话 ${session.profile.name || session.profile.host} 已断开：${reason}`);
   const shortcut = isMacOS ? "Command+R" : "Ctrl+R";
   terminalRuntimes.get(sessionId)?.terminal.writeln(
@@ -741,22 +810,24 @@ async function establishSshSession(sessionId: string, profile: HostProfile, cred
   try {
     await connect(profile.fingerprint || null);
   } catch (error) {
+    // Tauri 的 invoke 错误可能带有前缀/后缀，统一用正则提取，
+    // 指纹采用 OpenSSH base64 格式（含 + / 字符），不能只用 [a-f0-9] 匹配。
     const message = String(error);
-    if (message.startsWith("HOST_KEY_CONFIRM:")) {
-      const fingerprint = message.slice("HOST_KEY_CONFIRM:".length);
+    const unknown = message.match(HOST_KEY_CONFIRM_PATTERN)?.[1];
+    const changed = message.match(HOST_KEY_CHANGED_PATTERN)?.[1];
+    if (unknown) {
       await new Promise<void>((resolve, reject) => {
-        hostTrustRequest.value = { sessionId, profile, ...credential, fingerprint };
+        hostTrustRequest.value = { sessionId, profile, ...credential, fingerprint: unknown };
         resolveHostTrust = resolve;
         rejectHostTrust = reject;
       });
-    } else if (message.startsWith("HOST_KEY_CHANGED:")) {
-      const fingerprint = message.slice("HOST_KEY_CHANGED:".length);
+    } else if (changed) {
       await new Promise<void>((resolve, reject) => {
         hostTrustRequest.value = {
           sessionId,
           profile,
           ...credential,
-          fingerprint,
+          fingerprint: changed,
           knownFingerprint: profile.fingerprint,
         };
         resolveHostTrust = resolve;
@@ -787,8 +858,11 @@ async function trustHostFingerprint() {
       cols: runtime?.terminal.cols || 80,
       rows: runtime?.terminal.rows || 24,
     });
+    // 同步会话对象与已保存列表，避免两者不是同一引用时指纹丢失。
+    const saved = profiles.value.find((item) => item.id === request.profile.id);
+    if (saved) saved.fingerprint = request.fingerprint;
     request.profile.fingerprint = request.fingerprint;
-    persistProfiles();
+    if (!persistProfiles()) console.warn("主机指纹已信任，但写入本地存储失败，下次启动可能需要重新确认。");
     hostTrustRequest.value = null;
     resolveHostTrust?.();
   } catch (error) {
@@ -985,19 +1059,23 @@ function createTerminal(session: TerminalSession, element: HTMLElement) {
       ? invoke("local_start", { sessionId: session.id, cols: terminal.cols || 80, rows: terminal.rows || 24 })
       : establishSshSession(session.id, session.profile, credential, terminal.cols || 80, terminal.rows || 24);
     void start.then(() => {
+      // 会话可能在连接尚未完成时就被关闭，此时终端已 dispose。
+      if (terminalRuntimes.get(session.id) !== runtime) return;
       if (sessionStates[session.id] === "connecting") {
         sessionStates[session.id] = "connected";
         connectionStates[session.profile.id] = "connected";
         scheduleTerminalResize(session, runtime, 180);
       }
     }).catch((error: unknown) => {
+      if (terminalRuntimes.get(session.id) !== runtime) return;
       sessionStates[session.id] = "disconnected";
-      connectionStates[session.profile.id] = "disconnected";
+      syncConnectionState(session.profile.id);
       terminal.writeln(`\r\n\x1b[31m${session.kind === "local" ? "本地终端启动失败" : "SSH 连接失败"}：${String(error)}\x1b[0m\r\n`);
     });
   }).catch((error: unknown) => {
+    if (terminalRuntimes.get(session.id) !== runtime) return;
     sessionStates[session.id] = "disconnected";
-    connectionStates[session.profile.id] = "disconnected";
+    syncConnectionState(session.profile.id);
     terminal.writeln(`\r\n\x1b[31m无法监听终端输出：${String(error)}\x1b[0m\r\n`);
   });
   runtime.resizeObserver.observe(element);
@@ -1036,8 +1114,7 @@ async function connectProfile(profile: HostProfile, credential: AuthInput) {
   connectionStates[profile.id] = "connecting";
   sessions.value.push({ id: sessionId, kind: "ssh", profile });
   activeSessionId.value = sessionId;
-  isModalOpen.value = false;
-  profileForm.password = "";
+  closeConnectionModal();
 }
 async function reconnectActiveSession() {
   const session = activeSession.value;
@@ -1064,24 +1141,34 @@ async function reconnectActiveSession() {
 
   const sessionId = session.id;
   const runtime = terminalRuntimes.get(sessionId);
+  // 重连过程中会话可能被关闭；后续每个 await 之后都要确认它仍然存在，
+  // 否则会对已 dispose 的 xterm 实例操作，或把已删除的会话重新标记为已连接。
+  const sessionAlive = () => sessions.value.some((item) => item.id === sessionId)
+    && terminalRuntimes.get(sessionId) === runtime;
+  const reconnectPending = () => sessionAlive() && sessionStates[sessionId] === "connecting";
+  const abortReconnect = () => {
+    // 放弃重连时把会话从 connecting 落到 disconnected，避免状态卡住。
+    if (sessions.value.some((item) => item.id === sessionId) && sessionStates[sessionId] === "connecting") {
+      sessionStates[sessionId] = "disconnected";
+    }
+    syncConnectionState(session.profile.id);
+  };
   runtime?.flushInput();
   sessionStates[sessionId] = "connecting";
   connectionStates[session.profile.id] = "connecting";
   await runtime?.writeQueue;
+  if (!reconnectPending()) { abortReconnect(); return; }
 
   const stopCommand = session.kind === "local" ? "local_stop" : "ssh_disconnect";
   await invoke(stopCommand, { sessionId }).catch((error: unknown) => {
     console.error(`重新连接前关闭旧会话失败：${String(error)}`);
   });
-  if (sftpOpen.value) {
-    sftpOpen.value = false;
-    sftpEntries.value = [];
-    sftpError.value = "";
-  }
+  if (!reconnectPending()) { abortReconnect(); return; }
+  if (sftpSessionId.value === sessionId) closeSftpPanel();
 
   const cols = runtime?.terminal.cols || 80;
   const rows = runtime?.terminal.rows || 24;
-  runtime?.terminal.clear();
+  if (runtime) runtime.terminal.clear();
   try {
     if (session.kind === "local") {
       await invoke("local_start", { sessionId, cols, rows });
@@ -1089,8 +1176,9 @@ async function reconnectActiveSession() {
       sshCredentials.set(sessionId, credential);
       await establishSshSession(sessionId, session.profile, credential, cols, rows);
     }
-    if (!sessions.value.some((item) => item.id === sessionId)) {
-      await invoke(stopCommand, { sessionId });
+    if (!reconnectPending()) {
+      await invoke(stopCommand, { sessionId }).catch(() => undefined);
+      abortReconnect();
       return;
     }
     sessionStates[sessionId] = "connected";
@@ -1101,9 +1189,11 @@ async function reconnectActiveSession() {
       runtime.terminal.focus();
     }
   } catch (error) {
-    sessionStates[sessionId] = "disconnected";
-    connectionStates[session.profile.id] = "disconnected";
-    runtime?.terminal.writeln(`\r\n\x1b[31m重新连接失败：${String(error)}\x1b[0m\r\n`);
+    if (sessionAlive()) {
+      sessionStates[sessionId] = "disconnected";
+      syncConnectionState(session.profile.id);
+      runtime?.terminal.writeln(`\r\n\x1b[31m重新连接失败：${String(error)}\x1b[0m\r\n`);
+    }
   }
 }
 function formatSftpError(error: unknown): string {
@@ -1115,20 +1205,44 @@ function formatSftpError(error: unknown): string {
   return message;
 }
 
+function sftpSession(): { sessionId: string; session: TerminalSession } | null {
+  const sessionId = sftpSessionId.value;
+  const session = sessions.value.find((item) => item.id === sessionId);
+  if (!sessionId || !session || session.kind !== "ssh" || sessionStates[sessionId] !== "connected") return null;
+  return { sessionId, session };
+}
+function requireSftpSession() {
+  const target = sftpSession();
+  if (!target) {
+    sftpError.value = "SSH 会话已断开，请重新连接后再使用 SFTP。";
+    return null;
+  }
+  return target.sessionId;
+}
+function closeSftpPanel() {
+  sftpOpen.value = false;
+  sftpSessionId.value = null;
+  sftpEntries.value = [];
+  sftpError.value = "";
+  sftpTransfer.value = "";
+  sftpLoading.value = false;
+}
 async function refreshSftp(path = sftpPath.value) {
-  const session = activeSession.value;
-  if (!session || session.kind !== "ssh" || sessionStates[session.id] !== "connected") return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
   sftpLoading.value = true;
   sftpError.value = "";
   try {
     const result = await invoke<{ path: string; entries: SftpEntry[] }>("sftp_list", {
-      sessionId: session.id,
+      sessionId,
       path,
     });
+    // 请求返回时用户可能已经切换到别的会话，丢弃过期结果。
+    if (sftpSessionId.value !== sessionId) return;
     sftpPath.value = result.path;
     sftpEntries.value = result.entries;
   } catch (error) {
-    sftpError.value = formatSftpError(error);
+    if (sftpSessionId.value === sessionId) sftpError.value = formatSftpError(error);
   } finally {
     sftpLoading.value = false;
   }
@@ -1136,10 +1250,17 @@ async function refreshSftp(path = sftpPath.value) {
 async function openSftp() {
   settingsOpen.value = false;
   sessionsOpen.value = false;
-  if (activeSession.value?.kind !== "ssh" || activeState.value !== "connected") {
+  windowMenuOpen.value = false;
+  const session = activeSession.value;
+  if (!session || session.kind !== "ssh" || activeState.value !== "connected") {
     window.alert("请先连接 SSH 主机，再使用 SFTP。");
     return;
   }
+  // 绑定打开面板时的会话，之后的每个文件操作都只发往这台主机。
+  sftpSessionId.value = session.id;
+  sftpPath.value = ".";
+  sftpEntries.value = [];
+  sftpError.value = "";
   sftpOpen.value = true;
   await refreshSftp(sftpPath.value);
 }
@@ -1159,9 +1280,10 @@ function formatBytes(size: number | null) {
 async function uploadSftpFile(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
-  const session = activeSession.value;
   input.value = "";
-  if (!file || !session || session.kind !== "ssh") return;
+  if (!file) return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
   const existing = sftpEntries.value.find((entry) => entry.name === file.name);
   const overwrite = existing ? window.confirm(`远程目录中已存在“${file.name}”，是否覆盖？`) : false;
   if (existing && !overwrite) return;
@@ -1175,7 +1297,7 @@ async function uploadSftpFile(event: Event) {
       const end = Math.min(offset + SFTP_CHUNK_SIZE, file.size);
       const bytes = Array.from(new Uint8Array(await file.slice(offset, end).arrayBuffer()));
       await invoke("sftp_upload_chunk", {
-        sessionId: session.id,
+        sessionId,
         path,
         offset,
         data: bytes,
@@ -1195,8 +1317,8 @@ async function uploadSftpFile(event: Event) {
   }
 }
 async function downloadSftpFile(entry: SftpEntry) {
-  const session = activeSession.value;
-  if (!session || session.kind !== "ssh") return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
   sftpError.value = "";
   sftpLoading.value = true;
   try {
@@ -1204,7 +1326,7 @@ async function downloadSftpFile(entry: SftpEntry) {
     let offset = 0;
     while (true) {
       const bytes = await invoke<number[]>("sftp_download_chunk", {
-        sessionId: session.id,
+        sessionId,
         path: entry.path,
         offset,
       });
@@ -1220,8 +1342,14 @@ async function downloadSftpFile(entry: SftpEntry) {
     const link = document.createElement("a");
     link.href = url;
     link.download = entry.name;
+    link.style.display = "none";
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    // WebView 需要在点击后异步取走 Blob，立即 revoke 会让下载静默失败。
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+      link.remove();
+    }, 1000);
   } catch (error) {
     sftpError.value = formatSftpError(error);
   } finally {
@@ -1231,11 +1359,12 @@ async function downloadSftpFile(entry: SftpEntry) {
 }
 async function createSftpDirectory() {
   const name = window.prompt("新目录名称");
-  const session = activeSession.value;
-  if (!name?.trim() || !session || session.kind !== "ssh") return;
+  if (!name?.trim()) return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
   try {
     await invoke("sftp_mkdir", {
-      sessionId: session.id,
+      sessionId,
       path: remoteChildPath(name.trim()),
     });
     await refreshSftp();
@@ -1245,11 +1374,11 @@ async function createSftpDirectory() {
 }
 async function deleteSftpEntry(entry: SftpEntry) {
   if (!window.confirm(`确定删除“${entry.name}”吗？`)) return;
-  const session = activeSession.value;
-  if (!session || session.kind !== "ssh") return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
   try {
     await invoke("sftp_delete", {
-      sessionId: session.id,
+      sessionId,
       path: entry.path,
     });
     await refreshSftp();
@@ -1306,10 +1435,11 @@ async function saveAndConnect() {
   }
   if (editingProfileId.value) profiles.value = profiles.value.map((item) => item.id === profile.id ? profile : item);
   else profiles.value.unshift(profile);
-  persistProfiles();
-  profileForm.password = "";
-  profileForm.privateKey = "";
-  profileForm.passphrase = "";
+  if (!persistProfiles()) {
+    formError.value = "主机资料无法写入本地存储（空间不足或存储不可用），已取消连接，请检查后重试。";
+    return;
+  }
+  clearSensitiveInputs();
   await connectProfile(profile, credential);
 }
 async function closeSession(sessionId = activeSessionId.value) {
@@ -1326,14 +1456,12 @@ async function closeSession(sessionId = activeSessionId.value) {
   runtime?.flushInput();
   const pendingWrites = runtime?.writeQueue;
   sessionStates[sessionId] = "disconnected";
-  if (session.kind === "local" || !sessions.value.some((item) => item.profile.id === session.profile.id)) {
-    connectionStates[session.profile.id] = "disconnected";
-  }
+  syncConnectionState(session.profile.id);
   if (hostTrustRequest.value?.sessionId === sessionId) cancelHostTrust();
   pendingCredentials.delete(sessionId);
   sshCredentials.delete(sessionId);
   delete sessionStates[sessionId];
-  sftpOpen.value = false;
+  if (sftpSessionId.value === sessionId) closeSftpPanel();
   destroyTerminal(sessionId);
   const command = session.kind === "local" ? "local_stop" : "ssh_disconnect";
   await pendingWrites;
@@ -1365,6 +1493,8 @@ watch([theme, fontFamily, fontSize, wallpaper, wallpaperTransparency], async ([n
   }
 });
 watch(activeSessionId, async (sessionId) => {
+  // SFTP 面板属于打开时的那个会话，切走后不再保留。
+  if (sftpOpen.value && sftpSessionId.value !== sessionId) closeSftpPanel();
   if (!sessionId) return;
   await nextTick();
   const runtime = terminalRuntimes.get(sessionId);
@@ -1436,7 +1566,7 @@ onUnmounted(() => {
               </div>
               <input ref="wallpaperInput" class="hidden-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" @change="loadWallpaper" />
               <label v-if="wallpaper" class="wallpaper-opacity">
-                <span>背景透明度 <strong>{{ wallpaperTransparency }}%</strong></span>
+                <span>壁纸可见度 <strong>{{ wallpaperTransparency }}%</strong></span>
                 <input :value="wallpaperTransparency" type="range" min="0" max="80" step="5" @input="setWallpaperTransparency(Number(($event.target as HTMLInputElement).value))" />
               </label>
               <span v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</span>
@@ -1477,14 +1607,16 @@ onUnmounted(() => {
 
     <div class="app-body">
       <section class="main-panel">
-        <div v-if="(isMacOS || isWindowsOS) && runtimeAvailable" class="session-strip" :class="{ 'app-titlebar': isMacOS || isWindowsOS }">
-          <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
-            <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
-            <TerminalSquare :size="15" />
-            <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
-            <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
+        <div v-if="(isMacOS || isWindowsOS) && runtimeAvailable" class="session-strip app-titlebar">
+          <div class="session-tabs">
+            <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
+              <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
+              <TerminalSquare :size="15" />
+              <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
+              <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
+            </div>
+            <button class="new-tab-button" type="button" title="打开会话列表" aria-label="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
           </div>
-          <button class="new-tab-button" type="button" title="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
           <div class="window-menu-wrap">
             <button class="window-menu-button" type="button" aria-label="打开应用菜单" :aria-expanded="windowMenuOpen" @click.stop="toggleWindowMenu">
               <ChevronDown :size="14" />
@@ -1502,13 +1634,15 @@ onUnmounted(() => {
           </div>
         </div>
         <div v-else-if="sessions.length > 0" class="session-strip">
-          <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
-            <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
-            <TerminalSquare :size="15" />
-            <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
-            <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
+          <div class="session-tabs">
+            <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
+              <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
+              <TerminalSquare :size="15" />
+              <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
+              <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
+            </div>
+            <button class="new-tab-button" type="button" title="打开会话列表" aria-label="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
           </div>
-          <button class="new-tab-button" type="button" title="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
         </div>
         <div
           v-for="session in sessions"
@@ -1539,11 +1673,11 @@ onUnmounted(() => {
       </section>
     </div>
 
-    <div v-if="isModalOpen" class="modal-backdrop" @click.self="isModalOpen = false">
+    <div v-if="isModalOpen" class="modal-backdrop" @click.self="closeConnectionModal()">
       <section class="connection-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <header class="modal-header">
           <div class="modal-icon"><Server :size="18" /></div><div><span class="eyebrow">SSH CONNECTION</span><h2 id="modal-title">{{ editingProfileId ? "连接主机" : "新建连接" }}</h2></div>
-          <button class="icon-button modal-close" type="button" aria-label="关闭" @click="isModalOpen = false"><X :size="18" /></button>
+          <button class="icon-button modal-close" type="button" aria-label="关闭" @click="closeConnectionModal()"><X :size="18" /></button>
         </header>
         <form class="connection-form" @submit.prevent="saveAndConnect">
           <label class="field-label">连接名称<input v-model="profileForm.name" autofocus autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="例如：生产环境" /></label>
@@ -1568,7 +1702,7 @@ onUnmounted(() => {
             <button class="secondary-button" type="button" :disabled="testLoading" @click="testConnection(testFingerprintToTrust)">信任指纹并重试</button>
           </div>
           <div class="credential-note"><Check :size="14" />凭据保存于系统凭据管理器，不写入主机资料。</div>
-          <div class="modal-actions"><button class="secondary-button" type="button" :disabled="testLoading" @click="testConnection()">{{ testLoading ? "测试中…" : "测试连接" }}</button><button class="secondary-button" type="button" @click="isModalOpen = false">取消</button><button class="primary-button modal-submit" type="submit"><TerminalSquare :size="16" /> 保存并连接</button></div>
+          <div class="modal-actions"><button class="secondary-button" type="button" :disabled="testLoading" @click="testConnection()">{{ testLoading ? "测试中…" : "测试连接" }}</button><button class="secondary-button" type="button" @click="closeConnectionModal()">取消</button><button class="primary-button modal-submit" type="submit"><TerminalSquare :size="16" /> 保存并连接</button></div>
         </form>
       </section>
     </div>
@@ -1646,12 +1780,12 @@ onUnmounted(() => {
       </div>
       <button class="update-toast-close" type="button" :aria-label="`忽略 ${latestRelease.version} 更新提示`" @click="dismissUpdateToast"><X :size="15" /></button>
     </section>
-    <div v-if="sftpOpen" class="modal-backdrop sftp-backdrop" @click.self="sftpOpen = false">
+    <div v-if="sftpOpen" class="modal-backdrop sftp-backdrop" @click.self="closeSftpPanel()">
       <section class="sftp-modal" role="dialog" aria-modal="true" aria-labelledby="sftp-title">
         <header class="sftp-header">
           <div class="modal-icon"><Folder :size="18" /></div>
           <div class="sftp-heading"><span class="eyebrow">SECURE FILE TRANSFER</span><h2 id="sftp-title">SFTP 文件</h2></div>
-          <button class="icon-button modal-close" type="button" aria-label="关闭 SFTP" @click="sftpOpen = false"><X :size="18" /></button>
+          <button class="icon-button modal-close" type="button" aria-label="关闭 SFTP" @click="closeSftpPanel()"><X :size="18" /></button>
         </header>
         <div class="sftp-toolbar">
           <button class="sftp-tool-button" type="button" title="上级目录" :disabled="sftpPath === '/'" @click="refreshSftp(parentSftpPath())"><ChevronDown class="sftp-up-icon" :size="15" /></button>
@@ -1682,488 +1816,495 @@ onUnmounted(() => {
 </template>
 
 <style>
-@import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap");
-:root { font-family: "DM Sans", "Segoe UI", sans-serif; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; font-optical-sizing: auto; font-size: 14px; font-weight: 400; color: #282e2b; background: #050505; }
+/* ============================================================
+   Apex Term · 统一设计系统
+   一套变量同时驱动浅色 / 深色外观，去掉历史遗留的重复覆盖规则。
+   ============================================================ */
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 * { box-sizing: border-box; }
 html, body, #app { width: 100%; height: 100%; overflow: hidden; }
-body { margin: 0; min-width: 360px; min-height: 0; background: #050505; }
-button, input, select { font: inherit; }
+body { margin: 0; min-width: 360px; background: #0d1210; }
+button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
-.app-shell { --canvas:#f4f4ef; --sidebar:#fbfbf7; --surface:#fff; --surface-muted:#f2f3ed; --text:#29312d; --text-soft:#68736c; --text-faint:#9aa29b; --border:#e6e8e1; --accent:#577d60; --accent-bright:#a5d38c; height:100%; min-height:0; overflow:hidden; color:var(--text); background:var(--canvas); display:flex; flex-direction:column; }
-.session-tab,.welcome-footnote,.modal-header,.modal-actions { display:flex; align-items:center; }
-.native-menu-panels { position:static; }
-.sessions-popover,.settings-popover { position:fixed; z-index:8; top:12px; left:12px; right:auto; pointer-events:auto; border:1px solid var(--border); border-radius:8px; color:var(--text); background:var(--sidebar); box-shadow:0 12px 34px #0006; }
-.sessions-popover { width:320px; max-height:calc(100vh - 24px); display:flex; flex-direction:column; padding:9px; }
-.sessions-popover-heading { display:flex; align-items:center; justify-content:space-between; padding:5px 5px 9px; font-size:11px; font-weight:600; }.sessions-popover-heading button { display:inline-flex; align-items:center; gap:4px; padding:5px 8px; border:1px solid var(--border); border-radius:5px; color:var(--accent); background:var(--surface); font-size:10px; }.saved-session-list { min-height:0; max-height:min(260px, calc(100vh - 230px)); flex:0 1 260px; overflow-y:auto; overscroll-behavior:contain; }.saved-session-row { display:flex; align-items:center; border-radius:5px; }.saved-session-row:hover,.saved-session.active { background:var(--surface-muted); }.saved-session { min-width:0; min-height:44px; flex:1; display:flex; align-items:center; gap:10px; padding:5px 8px; border:0; color:var(--text-soft); text-align:left; background:transparent; }.saved-session-copy { min-width:0; flex:1; display:flex; flex-direction:column; gap:3px; }.saved-session-copy strong,.saved-session-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.saved-session-copy strong { color:var(--text); font-size:10px; font-weight:500; }.saved-session-copy small { color:var(--text-faint); font-family:"IBM Plex Mono",monospace; font-size:9px; }.saved-session-delete { width:29px; height:29px; display:grid; place-items:center; border:0; border-radius:4px; color:var(--text-faint); background:transparent; }.saved-session-delete:hover { color:#bd5e54; background:#bd5e5415; }.sessions-divider { height:1px; margin:5px 0; background:var(--border); }.session-search { height:31px; margin:0 0 6px; }.sessions-empty { padding:20px 8px; color:var(--text-faint); text-align:center; font-size:10px; }.sessions-footnote { padding:8px 5px 2px; border-top:1px solid var(--border); color:var(--text-faint); font-size:9px; }
-.local-session-button { width:100%; min-height:68px; flex:0 0 auto; display:flex; align-items:center; gap:11px; margin:2px 0 5px; padding:9px 10px; border:1px solid var(--accent); border-radius:8px; color:var(--text); text-align:left; background:linear-gradient(135deg,var(--surface),var(--surface-muted)); box-shadow:inset 0 1px #ffffff0a,0 4px 12px #0003; font-family:inherit; cursor:pointer; transition:transform .15s ease,border-color .15s ease,background .15s ease,box-shadow .15s ease; }
-.local-session-button:hover { transform:translateY(-1px); border-color:var(--accent-bright); background:linear-gradient(135deg,var(--surface-muted),var(--surface)); box-shadow:inset 0 1px #ffffff12,0 7px 17px #0004; }
-.local-session-button:active { transform:translateY(0) scale(.99); }
-.local-session-button:focus-visible { outline:2px solid var(--accent-bright); outline-offset:2px; }
-.local-session-icon { width:38px; height:38px; flex:0 0 38px; display:grid; place-items:center; border:1px solid var(--border); border-radius:9px; color:var(--accent-bright); background:var(--surface-muted); }
-.local-session-copy { min-width:0; flex:1; display:flex; flex-direction:column; gap:4px; }
-.local-session-copy strong { color:var(--text); font-size:11px; font-weight:600; }
-.local-session-copy small { color:var(--text-soft); font-size:9px; line-height:1.4; }
-.local-session-cta { display:flex; align-items:center; gap:4px; padding:6px 7px; border:1px solid var(--border); border-radius:6px; color:var(--accent-bright); background:var(--surface-muted); font-size:9px; font-weight:600; white-space:nowrap; transition:color .15s ease,border-color .15s ease,background .15s ease; }
-.local-session-button:hover .local-session-cta { border-color:var(--accent); color:var(--text); background:var(--surface); }
-.settings-popover { width:218px; padding:14px; }
-.settings-title { margin-bottom:12px; color:var(--text); font-size:12px; font-weight:600; }.settings-select { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:9px; color:var(--text-soft); font-size:10px; }.settings-select select { width:132px; height:30px; padding:0 7px; border:1px solid var(--border); border-radius:5px; outline:none; color:var(--text); background:var(--surface); font-size:10px; }
-.app-body { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1fr); }.eyebrow { color:#9aa29b; font-family:"IBM Plex Mono",monospace; font-size:9px; font-weight:500; letter-spacing:1px; }.add-button { width:30px; height:30px; display:grid; place-items:center; color:#f5f8f3; background:#52725b; border:0; border-radius:7px; }.add-button:hover,.primary-button:hover { background:#46644e; }
-.search-box { height:35px; margin:0 15px 14px; padding:0 9px; display:flex; align-items:center; gap:8px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text-faint); }.search-box svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.6; }.search-box input { width:100%; min-width:0; border:0; outline:0; color:var(--text); background:transparent; font-size:11px; }.search-box input::placeholder { color:#a4aba5; }.search-box kbd { padding:1px 5px; border:1px solid var(--border); border-radius:4px; color:#a0a69f; font-family:"IBM Plex Mono",monospace; font-size:10px; }.host-list { flex:1; min-height:0; overflow:auto; padding:0 9px; }.sidebar-empty { min-height:145px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; color:var(--text-faint); font-size:11px; }.sidebar-empty button { display:flex; align-items:center; gap:3px; padding:6px 9px; color:var(--accent); background:transparent; border:0; font-size:11px; }.host-item { margin-bottom:4px; padding:4px; border:1px solid transparent; border-radius:7px; }.host-item.selected { background:#edf2eb; border-color:#e4ebe1; }.host-main { width:100%; gap:10px; padding:6px 5px; border:0; color:inherit; text-align:left; background:transparent; }.host-icon { width:29px; height:29px; display:grid; flex:0 0 29px; place-items:center; border-radius:6px; color:#73847a; background:#f0f2ed; }.host-copy { min-width:0; flex:1; display:flex; flex-direction:column; gap:3px; }.host-copy strong { overflow:hidden; color:var(--text); font-size:11px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; }.host-copy small { overflow:hidden; color:var(--text-faint); font-family:"IBM Plex Mono",monospace; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }.status-dot,.tab-live-dot,.statusbar-led { width:6px; height:6px; flex:0 0 6px; border-radius:50%; background:#b2b8b1; }.status-dot.connected,.tab-live-dot.connected,.statusbar-led.connected { background:#77a882; box-shadow:0 0 0 3px #77a88220; }.status-dot.connecting,.tab-live-dot.connecting,.statusbar-led.connecting { background:#d4a85a; }.host-actions { justify-content:space-between; padding:0 7px 2px 45px; color:#a1a8a1; font-family:"IBM Plex Mono",monospace; font-size:9px; }.host-actions button { padding:2px; display:grid; place-items:center; border:0; color:#a8aea8; background:transparent; opacity:0; }.host-item:hover .host-actions button { opacity:1; }.host-actions button:hover { color:#bd5e54; }.sidebar-footer { min-height:59px; gap:9px; padding:10px 15px; border-top:1px solid var(--border); }.footer-avatar { width:27px; height:27px; display:grid; place-items:center; border-radius:7px; color:#617361; background:#e8ede4; font-family:"IBM Plex Mono",monospace; font-size:9px; font-weight:600; }.footer-copy { display:flex; flex:1; flex-direction:column; gap:2px; }.footer-copy strong { color:var(--text); font-size:10px; font-weight:600; }.footer-copy span { color:var(--text-faint); font-size:9px; }.version-tag { color:#a6aca5; font-family:"IBM Plex Mono",monospace; font-size:9px; }
-.main-panel { min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--canvas); }.toolbar { height:52px; flex:0 0 52px; justify-content:space-between; padding:0 22px; border-bottom:1px solid var(--border); }.breadcrumb { gap:9px; font-size:11px; }.breadcrumb-muted { color:var(--text-faint); }.breadcrumb-separator { color:#c0c5bd; }.breadcrumb-current { color:var(--text); font-weight:500; }.toolbar-controls { gap:11px; }.terminal-state { gap:6px; color:var(--text-faint); font-size:10px; }.terminal-state.connected { color:#60866a; }.terminal-state.connecting { color:#a98449; }.spin { animation:spin 1.1s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }.toolbar-divider { width:1px; height:17px; background:var(--border); }.select-control { gap:5px; color:var(--text-soft); }.select-control select { max-width:127px; padding:3px 0; appearance:none; border:0; outline:0; color:var(--text-soft); background:transparent; font-size:10px; cursor:pointer; }.select-control select option { color:#29312d; background:#fff; }.size-control select { width:43px; }.session-strip { height:39px; flex:0 0 39px; display:flex; align-items:stretch; gap:2px; padding:0 15px; background:var(--sidebar); border-bottom:1px solid var(--border); }.session-tab { position:relative; gap:8px; padding:0 12px; color:var(--text-soft); font-size:10px; }.session-tab::after { position:absolute; right:0; bottom:-1px; left:0; height:2px; content:""; background:var(--accent); }.tab-live-dot { width:6px; height:6px; flex-basis:6px; }.tab-host { color:var(--text-faint); font-family:"IBM Plex Mono",monospace; font-size:9px; }.session-tab button { width:19px; height:19px; display:grid; place-items:center; margin-left:4px; border:0; border-radius:4px; color:var(--text-faint); background:transparent; }.session-tab button:hover { color:var(--text); background:var(--surface-muted); }.new-tab-button { width:30px; display:grid; place-items:center; border:0; color:var(--text-soft); background:transparent; }.new-tab-button:hover { color:var(--text); }
-.terminal-stage { position:relative; flex:1; min-height:0; margin:15px 17px 10px; overflow:hidden; border:1px solid #2b332e; border-radius:8px; background:#171c1a; box-shadow:0 5px 18px #26372d10; }.terminal-stage.terminal-paper { border-color:#dfddd4; background:#f5f4ef; }.terminal-mount { position:absolute; inset:18px; }.terminal-mount .xterm { height:100%; }
-.welcome-stage { position:relative; flex:1; min-height:0; display:grid; place-items:center; overflow:hidden; background:radial-gradient(ellipse at 51% 46%,#fbfcf8 0%,#f4f5ef 52%,#eef0e9 100%); }.app-shell.appearance-light .welcome-stage { background:radial-gradient(ellipse at 51% 46%,#fffefa 0%,#f7f4ec 57%,#efece3 100%); }.welcome-stage::before { position:absolute; inset:0; content:""; opacity:.22; background-image:radial-gradient(#869584 .55px,transparent .55px); background-size:17px 17px; mask-image:linear-gradient(90deg,transparent 15%,#000 50%,transparent 85%); }.welcome-content { position:relative; z-index:1; display:flex; flex-direction:column; align-items:center; padding:28px 20px; text-align:center; animation:rise-in .55s ease-out both; } @keyframes rise-in { from { opacity:0; transform:translateY(9px); } to { opacity:1; transform:translateY(0); } }.welcome-art { position:relative; width:132px; height:112px; margin-bottom:14px; display:grid; place-items:center; }.orbit { position:absolute; width:112px; height:66px; border:1px solid #cbd5c8; border-radius:50%; transform:rotate(-28deg); }.orbit-two { width:91px; height:92px; border-color:#d6ddd2; transform:rotate(36deg); }.welcome-terminal { position:relative; width:63px; height:51px; display:flex; align-items:center; padding-left:13px; border:1px solid #647b67; border-radius:8px; color:#dcebdd; background:#405747; box-shadow:0 9px 17px #31463630; font-family:"IBM Plex Mono",monospace; font-size:18px; }.welcome-terminal i { position:absolute; right:13px; bottom:14px; width:7px; height:2px; background:#b5d6af; animation:blink 1.2s steps(2,start) infinite; } @keyframes blink { to { visibility:hidden; } }.art-spark { position:absolute; color:#6c8a69; font-family:"IBM Plex Mono",monospace; font-size:18px; }.spark-one { top:5px; right:18px; }.spark-two { bottom:8px; left:12px; color:#b39d6d; font-size:28px; }.welcome-kicker { display:flex; align-items:center; gap:7px; color:#829183; font-family:"IBM Plex Mono",monospace; font-size:9px; letter-spacing:1.2px; }.welcome-kicker span { width:5px; height:5px; border-radius:50%; background:#88a78a; }.welcome-content h2 { margin:15px 0 8px; color:#303b34; font-size:31px; font-weight:600; line-height:1.2; }.welcome-content h2 em { color:#618068; font-style:normal; }.welcome-content p { margin:0 0 22px; color:#869088; font-size:11px; }.primary-button { min-height:37px; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 14px; border:0; border-radius:6px; color:#f5f8f3; background:#55765d; font-size:11px; font-weight:500; transition:background .15s ease; }.welcome-footnote { gap:9px; margin-top:22px; color:#a0a69d; font-size:9px; }.footnote-line { width:21px; height:1px; background:#d5dad2; }.welcome-corner { position:absolute; right:22px; bottom:17px; color:#a7aea4; font-family:"IBM Plex Mono",monospace; font-size:9px; }.welcome-corner span { color:#748a75; }.main-footer { height:29px; flex:0 0 29px; justify-content:space-between; padding:0 18px; color:#a0a79e; font-family:"IBM Plex Mono",monospace; font-size:9px; }.main-footer>span:first-child { display:flex; align-items:center; gap:7px; }.footer-pulse { width:5px; height:5px; }
-.modal-backdrop { position:fixed; z-index:5; inset:0; display:grid; place-items:center; padding:20px; background:#17201ab0; backdrop-filter:blur(3px); }.connection-modal { width:min(100%,430px); max-height:calc(100vh - 40px); overflow-y:auto; padding:22px; border:1px solid #e6e8e1; border-radius:10px; background:#fbfbf7; box-shadow:0 22px 70px #17201a35; animation:rise-in .2s ease-out both; }.modal-header { position:relative; gap:12px; margin-bottom:21px; }.modal-icon { width:37px; height:37px; display:grid; place-items:center; border-radius:8px; color:#56745c; background:#e9efe6; }.modal-header h2 { margin:3px 0 0; color:#29312d; font-size:17px; font-weight:600; }.modal-close { position:absolute; top:0; right:0; }.connection-form { display:flex; flex-direction:column; gap:13px; }.field-label { display:flex; flex-direction:column; gap:6px; color:#626c64; font-size:10px; font-weight:500; }.field-label input { width:100%; height:37px; padding:0 10px; outline:none; border:1px solid #e1e5dd; border-radius:5px; color:#303832; background:#fff; font-size:11px; }.field-label input:focus { border-color:#78967b; box-shadow:0 0 0 3px #7193761c; }.field-label input::placeholder { color:#b3b9b2; }.form-row { display:flex; gap:10px; }.grow-field { flex:1; }.port-field { width:92px; }.form-error { margin:-4px 0 0; color:#b9574f; font-size:10px; }.credential-note { display:flex; align-items:center; gap:6px; margin-top:1px; color:#758778; font-size:10px; }.credential-note svg { color:#6d9473; }.modal-actions { justify-content:flex-end; gap:8px; margin-top:8px; padding-top:14px; border-top:1px solid #e9ebe5; }.secondary-button { min-height:36px; padding:0 13px; border:1px solid #e0e4dc; border-radius:6px; color:#687168; background:#fff; font-size:11px; }.secondary-button:hover { background:#f2f3ed; }.modal-submit { min-height:36px; }
-.primary-button:disabled { cursor:not-allowed; opacity:.55; }
-.auth-method-switch { display:flex; gap:6px; }.auth-method-option { flex:1; min-height:32px; border:1px solid #e1e5dd; border-radius:5px; color:#626c64; background:#fff; font-size:11px; }.auth-method-option:hover { background:#f2f3ed; }.auth-method-option.active { border-color:#78967b; color:#2f5d38; background:#eef4ec; font-weight:500; }.field-label textarea.private-key-input { width:100%; padding:9px 10px; outline:none; border:1px solid #e1e5dd; border-radius:5px; color:#303832; background:#fff; font-family:"IBM Plex Mono",monospace; font-size:10px; line-height:1.5; resize:vertical; }.field-label textarea.private-key-input:focus { border-color:#78967b; box-shadow:0 0 0 3px #7193761c; }.field-label textarea.private-key-input::placeholder { color:#b3b9b2; }
-.app-shell .auth-method-option { border-color:#3a4047; color:#b9c0c8; background:#1b1f24; }.app-shell .auth-method-option:hover { background:#232830; }.app-shell .auth-method-option.active { border-color:#8995a2; color:#d6e2d0; background:#232b27; }.app-shell .field-label textarea.private-key-input { border-color:#3a4047; color:#e3e6e9; background:#171a1e; }.app-shell .field-label textarea.private-key-input:focus { border-color:#8995a2; box-shadow:0 0 0 3px #aeb8c21a; }
-.welcome-content .runtime-message { max-width:320px; color:#9b6b4a; }
-.saved-session-edit { width:29px; height:29px; display:grid; place-items:center; border:0; border-radius:4px; color:var(--text-faint); background:transparent; }.saved-session-edit:hover { color:var(--accent); background:var(--surface-muted); }.about-modal { position:relative; width:min(100%,360px); padding:28px 26px 22px; border:1px solid var(--border); border-radius:10px; color:var(--text); text-align:center; background:var(--sidebar); box-shadow:0 22px 70px #17201a35; animation:rise-in .2s ease-out both; }.about-modal .modal-close { top:14px; right:14px; }.about-mark { width:50px; height:50px; display:grid; place-items:center; margin:3px auto 13px; border-radius:12px; color:#ecf3e9; background:#384c3e; }.about-modal h2 { margin:0; font-size:19px; font-weight:650; }.about-version { margin:6px 0 17px; color:var(--text-faint); font-family:"IBM Plex Mono",monospace; font-size:10px; }.about-description { margin:0 auto; max-width:260px; color:var(--text-soft); font-size:11px; line-height:1.7; }.about-credits { margin:18px 0; padding-top:14px; border-top:1px solid var(--border); color:var(--text-faint); font-family:"IBM Plex Mono",monospace; font-size:9px; }.about-close { min-width:76px; }
-.app-shell .terminal-stage.terminal-homebrew { border-color:#183018; box-shadow:0 0 24px #00ff0010; }.terminal-homebrew .terminal-statusbar { color:#00b800; background:#071007; }
-.settings-wrap { position:relative; }.settings-popover { position:absolute; z-index:8; top:41px; right:0; width:218px; padding:14px; border:1px solid var(--border); border-radius:8px; background:var(--sidebar); box-shadow:0 12px 34px #17201a20; }.settings-title { margin-bottom:12px; color:var(--text); font-size:12px; font-weight:600; }.settings-select { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:9px; color:var(--text-soft); font-size:10px; }.settings-select select { width:132px; height:30px; padding:0 7px; border:1px solid var(--border); border-radius:5px; outline:none; color:var(--text); background:var(--surface); font-size:10px; }.sftp-open-button { display:inline-flex; align-items:center; gap:6px; padding:6px 9px; border:1px solid var(--border); border-radius:5px; color:var(--text-soft); background:var(--sidebar); font-size:10px; }.sftp-open-button:hover { border-color:#b6c7b4; color:var(--accent); }.sftp-backdrop { z-index:6; }.sftp-modal { width:min(100%,680px); height:min(700px, calc(100vh - 40px)); min-height:320px; display:flex; flex-direction:column; overflow:hidden; border:1px solid #e6e8e1; border-radius:10px; color:#29312d; background:#fbfbf7; box-shadow:0 22px 70px #17201a35; animation:rise-in .2s ease-out both; }.sftp-header { position:relative; min-height:72px; display:flex; align-items:center; gap:12px; padding:16px 20px; border-bottom:1px solid #e6e8e1; }.sftp-heading h2 { margin:3px 0 0; font-size:16px; font-weight:600; }.sftp-toolbar { display:flex; align-items:center; gap:7px; padding:11px 16px; border-bottom:1px solid #e9ebe5; }.sftp-tool-button { width:31px; height:31px; flex:0 0 31px; display:grid; place-items:center; border:1px solid #e2e5de; border-radius:5px; color:#68736c; background:#fff; }.sftp-tool-button:hover:not(:disabled) { color:#577d60; border-color:#b9cbb7; }.sftp-tool-button:disabled { cursor:default; opacity:.45; }.sftp-up-icon { transform:rotate(90deg); }.sftp-open-icon { transform:rotate(-90deg); }.sftp-path-form { min-width:0; height:31px; flex:1; display:flex; overflow:hidden; border:1px solid #e2e5de; border-radius:5px; background:#fff; }.sftp-path-form input { width:100%; min-width:0; padding:0 9px; border:0; outline:0; color:#526056; font-family:"IBM Plex Mono",monospace; font-size:10px; }.sftp-path-form button { width:30px; flex:0 0 30px; display:grid; place-items:center; border:0; border-left:1px solid #edf0e9; color:#768178; background:transparent; }.hidden-file-input { display:none; }.sftp-columns,.sftp-entry { display:grid; grid-template-columns:minmax(0,1fr) 90px 72px; align-items:center; gap:8px; }.sftp-columns { padding:9px 19px; color:#929b92; background:#f5f6f1; font-size:9px; }.sftp-columns span:last-child { text-align:right; }.sftp-list { flex:1; min-height:0; overflow:auto; padding:3px 10px; }.sftp-entry { width:100%; min-height:38px; padding:0 8px; border:0; border-bottom:1px solid #eef0eb; color:#526056; text-align:left; background:transparent; }.sftp-entry:hover { background:#f3f6f1; }.sftp-entry-name { min-width:0; display:flex; align-items:center; gap:9px; color:#5d7661; }.sftp-entry-name span { overflow:hidden; color:#3d4840; font-size:10px; text-overflow:ellipsis; white-space:nowrap; }.sftp-entry-size { color:#8d978e; font-family:"IBM Plex Mono",monospace; font-size:9px; }.sftp-entry-actions { display:flex; justify-content:flex-end; gap:4px; }.sftp-entry-actions button { width:27px; height:27px; display:grid; place-items:center; border:0; border-radius:4px; color:#89948a; background:transparent; }.sftp-entry-actions button:hover { color:#bd5e54; background:#f8eeec; }.sftp-empty { padding:30px 12px; color:#9aa29b; text-align:center; font-size:11px; }.sftp-error { margin:10px; padding:9px 10px; border:1px solid #efd7d3; border-radius:5px; color:#a34e47; background:#fff7f5; font-size:10px; overflow-wrap:anywhere; }.sftp-footer { padding:10px 17px; border-top:1px solid #e9ebe5; color:#929b92; font-size:9px; }
-@media (max-width:900px) { .app-body { grid-template-columns:minmax(0,1fr); }.toolbar { padding:0 14px; }.toolbar-controls { gap:8px; }.terminal-stage { margin-right:10px; margin-left:10px; } }
-@media (max-width:760px) { .app-body { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); }.menu-button { gap:4px; padding:0 7px; font-size:10px; }.sessions-popover { width:min(320px,calc(100vw - 24px)); }.settings-popover { width:min(218px,calc(100vw - 24px)); }.toolbar { height:45px; flex-basis:45px; }.terminal-stage { margin:8px; }.terminal-mount { inset:12px 10px 35px; }.welcome-content h2 { font-size:27px; }.welcome-art { transform:scale(.85); margin-bottom:2px; }.sftp-columns,.sftp-entry { grid-template-columns:minmax(0,1fr) 65px 65px; gap:4px; }.sftp-header { padding:13px; }.sftp-toolbar { gap:5px; padding:9px; } }
-.about-author { margin:14px 0 0; color:var(--text-soft); font-size:10px; }
-@media (max-width:760px) { .topbar-right { margin-left:10px; }.sessions-popover,.settings-popover { left:auto; right:8px; } }
-.app-shell { background:var(--canvas); transition:opacity 100ms linear; }
-.app-shell.appearance-light { color-scheme:light; }
-.app-shell.appearance-dark { color-scheme:dark; --canvas:#181a1d; --sidebar:#1e2125; --surface:#25292e; --surface-muted:#2d3238; --text:#e3e6e9; --text-soft:#b3bac2; --text-faint:#7c858f; --border:#353b42; --accent:#aeb8c2; --accent-bright:#d3d9df; }
-.app-shell .main-panel,.app-shell .toolbar { background-color:var(--canvas); }
-.app-shell .session-strip { background-color:var(--sidebar); }
-.app-shell .terminal-stage { background-color:var(--terminal-background,var(--canvas)); }
-.app-shell .terminal-stage { border-color:var(--border); }
-.terminal-stage.terminal-graphite { box-shadow:0 5px 18px #0003; }
-.app-shell.appearance-dark .welcome-stage { background:radial-gradient(ellipse at 50% 45%,#24282d 0%,#181a1d 72%); }
-.app-shell.appearance-dark .welcome-stage::before { opacity:.12; background-image:radial-gradient(#aeb8c2 .55px,transparent .55px); }
-.app-shell.appearance-dark .welcome-kicker,.app-shell.appearance-dark .welcome-content p,.app-shell.appearance-dark .welcome-footnote { color:#aab2bb; }
-.app-shell.appearance-dark .welcome-content h2 { color:#e3e6e9; }
-.app-shell.appearance-dark .welcome-content h2 em { color:#b8c2cc; }
-.app-shell.appearance-dark .primary-button,.app-shell.appearance-dark .add-button { color:#f1f3f5; background:#59636e; }
-.app-shell.appearance-dark .primary-button:hover,.app-shell.appearance-dark .add-button:hover { background:#68737f; }
-.app-shell.appearance-dark .host-item.selected { background:#25292e; border-color:#353b42; }
-.app-shell.appearance-dark .host-icon { color:#aeb8c2; background:#282d33; }
-.app-shell.appearance-dark .about-mark { color:#e3e6e9; background:#353b42; }
-.settings-popover,.sessions-popover { color:var(--text); border-color:var(--border); background:var(--sidebar); }
-.settings-select,.sessions-popover-heading,.saved-session-copy strong { color:var(--text); }
-.settings-select select,.search-box,.sessions-popover-heading button { color:var(--text); border-color:var(--border); background:var(--surface); }
-.session-search input { color:#e5e5e5; }
-.connection-modal,.about-modal,.sftp-modal { color:#e5e5e5; border-color:#292929; background:#090909; }
-.modal-header h2,.about-modal h2 { color:#f0f0f0; }
-.modal-icon { color:#39e879; background:#102016; }
-.field-label { color:#b2b2b2; }
-.field-label input { color:#ededed; border-color:#333; background:#121212; }
-.field-label input::placeholder { color:#777; }
-.field-label input:focus { border-color:#39a867; box-shadow:0 0 0 3px #39a86720; }
-.credential-note,.about-description,.about-author { color:#a0a0a0; }
-.credential-note svg { color:#39e879; }
-.modal-actions,.about-credits { border-color:#292929; }
-.secondary-button { color:#d0d0d0; border-color:#383838; background:#151515; }
-.secondary-button:hover { background:#202020; }
-.trust-modal { text-align:left; }
-.trust-modal .about-mark { margin-left:0; }
-.host-fingerprint { display:block; margin-top:16px; padding:12px; overflow-wrap:anywhere; border:1px solid #333; border-radius:6px; color:#75e89e; background:#111; font-family:"IBM Plex Mono",monospace; font-size:11px; }
-.known-fingerprint { display:flex; flex-direction:column; gap:5px; margin-top:15px; padding:10px 12px; overflow-wrap:anywhere; border:1px solid #5d302d; border-radius:6px; color:#ffaaa3; background:#271614; font-size:10px; }
-.known-fingerprint code { font-family:"IBM Plex Mono",monospace; }
-.fingerprint-arrow { display:block; margin-top:11px; color:#a0a0a0; font-size:10px; }
-.trust-actions { justify-content:flex-end; }
-.menu-backdrop { z-index:10; cursor:default; }
-.menu-dialog { position:relative; top:auto; left:auto; right:auto; max-height:calc(100vh - 40px); overflow-y:auto; }
-.session-strip { min-height:46px; overflow-x:auto; }
-.session-tab { flex:0 0 auto; cursor:pointer; }
-.session-tab-active { color:var(--text); background:var(--surface-muted); box-shadow:inset 0 -2px var(--accent); }
-.session-tab button { display:grid; place-items:center; }
-.sftp-header { border-color:#292929; }
-.sftp-toolbar { border-color:#292929; background:#0d0d0d; }
-.sftp-tool-button,.sftp-path-form { color:#d0d0d0; border-color:#383838; background:#151515; }
-.sftp-tool-button:hover:not(:disabled) { color:#75e89e; border-color:#39a867; }
-.sftp-path-form input { color:#e5e5e5; background:#151515; }
-.sftp-path-form button { color:#b8b8b8; border-color:#383838; }
-.sftp-columns { color:#a5b2a8; background:#111; }
-.sftp-entry { color:#d0d0d0; border-color:#252525; }
-.sftp-entry:hover { background:#151a16; }
-.sftp-entry-name,.sftp-entry-name span { color:#d8eadb; }
-.sftp-entry-size,.sftp-entry-actions button { color:#a0a0a0; }
-.sftp-entry-actions button:hover { color:#ff8a80; background:#351c1c; }
-.sftp-empty,.sftp-footer { color:#a0a0a0; }
-.sftp-footer { border-color:#292929; }
-.sftp-error { color:#ffaaa3; border-color:#5d302d; background:#271614; }
-.test-status { margin:-4px 0 0; color:#75e89e; font-size:10px; }
-.fingerprint-confirm { display:flex; flex-direction:column; gap:8px; padding:10px; border:1px solid #66572e; border-radius:6px; color:#e6d39a; background:#211c10; font-size:10px; overflow-wrap:anywhere; }
-.fingerprint-confirm code { color:#f0dfa7; font-family:"IBM Plex Mono",monospace; }
-.delete-profile-backdrop { z-index:12; }
-.delete-profile-modal { text-align:left; }
-.delete-profile-modal .about-mark { margin-left:0; color:#ffaaa3; background:#351c1c; }
-.delete-profile-modal .about-description { margin:12px 0 0; }
-.delete-profile-error { margin-top:12px; overflow-wrap:anywhere; }
-.delete-profile-actions { margin-top:18px; }
-.danger-button { min-height:36px; padding:0 14px; border:1px solid #813d39; border-radius:6px; color:#fff; background:#8f3934; font-size:11px; }
-.danger-button:hover:not(:disabled) { background:#a6443e; }
-.danger-button:disabled { cursor:wait; opacity:.6; }
-.settings-popover { width:min(275px,calc(100vw - 24px)); }
-.wallpaper-setting { display:flex; flex-direction:column; gap:8px; margin-top:14px; padding-top:12px; border-top:1px solid var(--border); color:var(--text-soft); font-size:10px; }
-.wallpaper-actions { display:flex; gap:7px; }
-.wallpaper-actions button { min-height:29px; padding:0 9px; border:1px solid var(--border); border-radius:5px; color:var(--text); background:var(--surface); font-size:10px; }
-.wallpaper-actions button:hover { border-color:var(--accent); color:var(--accent); }
-.wallpaper-opacity { display:flex; flex-direction:column; gap:6px; margin-top:2px; }
-.wallpaper-opacity span { display:flex; justify-content:space-between; color:var(--text-soft); }
-.wallpaper-opacity strong { color:var(--accent); font-weight:600; }
-.wallpaper-opacity input { width:100%; accent-color:var(--accent); }
-.wallpaper-hint { color:var(--text-faint); font-size:9px; }
-.wallpaper-error { color:#d66b62; font-size:10px; overflow-wrap:anywhere; }
-.terminal-stage { background-position:center; background-size:cover; background-repeat:no-repeat; }
-.terminal-stage.has-wallpaper { margin:0; border:0; border-radius:0; background:var(--terminal-background,var(--canvas)); box-shadow:none; isolation:isolate; }
-.terminal-stage.has-wallpaper::before,.terminal-stage.has-wallpaper::after { position:absolute; inset:0; content:""; pointer-events:none; }
-.terminal-stage.has-wallpaper::before { z-index:-2; background-image:var(--wallpaper-image); background-position:center; background-size:cover; background-repeat:no-repeat; }
-.terminal-stage.has-wallpaper::after { z-index:-1; background:var(--terminal-background,var(--canvas)); opacity:var(--wallpaper-overlay-opacity); }
-.terminal-stage.has-wallpaper .terminal-mount { z-index:0; }
-.terminal-stage.has-wallpaper .terminal-mount .xterm .xterm-viewport { background-color:transparent !important; }
-.terminal-mount .xterm-viewport { scrollbar-width:none; }
-.terminal-mount .xterm-viewport::-webkit-scrollbar { display:none; width:0; height:0; }
-.app-titlebar { position:relative; z-index:11; height:46px; min-height:46px; flex:0 0 46px; overflow:visible; padding:0 0 0 15px; user-select:none; color:var(--text); background:var(--sidebar); border-color:var(--border); }
-.app-titlebar .session-tab { min-width:72px; max-width:240px; flex:0 1 auto; overflow:hidden; color:var(--text-soft); }
-.app-titlebar .session-tab-active { color:var(--text); background:var(--surface-muted); box-shadow:inset 0 -2px var(--accent); }
-.app-titlebar .tab-title { min-width:24px; flex:1 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.app-titlebar .session-tab::after { display:block; }
-.window-menu-wrap { position:relative; display:flex; flex:0 0 auto; align-items:center; }
-.window-menu-button { width:32px; height:30px; display:grid; place-items:center; border:0; border-radius:4px; color:var(--text-soft); background:transparent; }
-.window-menu-button:hover,.window-menu-button[aria-expanded="true"] { color:var(--text); background:var(--surface-muted); }
-.window-menu-dropdown { position:absolute; z-index:1; top:38px; left:0; width:190px; padding:5px; border:1px solid var(--border); border-radius:6px; background:var(--sidebar); box-shadow:0 12px 30px #0005; }
-.window-menu-dropdown button { width:100%; min-height:34px; display:flex; align-items:center; gap:9px; padding:0 9px; border:0; border-radius:4px; color:var(--text-soft); text-align:left; background:transparent; font-size:11px; }
-.window-menu-dropdown button:hover { color:var(--text); background:var(--surface-muted); }
-.window-menu-divider { height:1px; margin:5px 3px; background:var(--border); }
-.app-shell .modal-backdrop { background:#080a0de0; }
-.app-shell .sessions-popover,.app-shell .settings-popover { color:#e3e6e9; border-color:#3a4047; background:#202328; box-shadow:0 24px 64px #0009; }
-.app-shell .sessions-popover-heading,.app-shell .settings-title,.app-shell .settings-select { color:#e3e6e9; }
-.app-shell .sessions-popover-heading button,.app-shell .settings-select select,.app-shell .sessions-popover .search-box { color:#d5dae0; border-color:#3a4047; background:#292e34; }
-.app-shell .sessions-popover-heading button:hover { border-color:#626c77; background:#343a42; }
-.app-shell .saved-session { color:#b9c0c8; }
-.app-shell .saved-session-copy strong { color:#e3e6e9; }
-.app-shell .saved-session-copy small,.app-shell .sessions-footnote { color:#929ba5; }
-.app-shell .saved-session-row:hover,.app-shell .saved-session.active { background:#2b3036; }
-.app-shell .sessions-divider { background:#3a4047; }
-.app-shell .saved-session-delete,.app-shell .saved-session-edit { color:#929ba5; }
-.app-shell .saved-session-delete:hover,.app-shell .saved-session-edit:hover { color:#e3e6e9; background:#343a42; }
-.app-shell .connection-modal,.app-shell .about-modal,.app-shell .sftp-modal { color:#dfe3e8; border-color:#3a4047; background:#202328; box-shadow:0 28px 80px #0009; }
-.app-shell .modal-header h2,.app-shell .about-modal h2 { color:#f0f2f4; }
-.app-shell .modal-icon { color:#d5dbe2; background:#30363d; }
-.app-shell .connection-modal .eyebrow { color:#858f9a; }
-.app-shell .field-label { color:#b9c0c8; }
-.app-shell .field-label input { color:#e3e6e9; border-color:#3a4047; background:#171a1e; }
-.app-shell .field-label input::placeholder { color:#737d87; }
-.app-shell .field-label input:focus { border-color:#8995a2; box-shadow:0 0 0 3px #aeb8c21a; }
-.app-shell .credential-note { color:#aab3bd; }
-.app-shell .credential-note svg { color:#aeb8c2; }
-.app-shell .modal-actions { border-color:#3a4047; }
-.app-shell .secondary-button { color:#c8ced5; border-color:#454c54; background:#2a2f35; }
-.app-shell .secondary-button:hover { color:#fff; background:#363c44; }
-.app-shell .connection-modal .primary-button { color:#171a1e; background:#c1c8d0; }
-.app-shell .connection-modal .primary-button:hover { background:#d4dae0; }
-.app-shell .modal-close { position:absolute; top:16px; right:16px; width:32px; height:32px; display:grid; place-items:center; padding:0; border:1px solid #414850; border-radius:9px; color:#aeb7c1; background:#292e34; transition:background .15s ease,color .15s ease,border-color .15s ease,transform .15s ease; }
-.app-shell .modal-close:hover { transform:rotate(90deg); color:#fff; border-color:#65707b; background:#3a4149; }
-.app-shell .modal-close:focus-visible { outline:2px solid #aeb8c2; outline-offset:2px; }
-.app-shell .about-modal .modal-close { top:14px; right:14px; }
-.session-tab { min-width:72px; max-width:240px; flex:0 1 auto; overflow:hidden; }
-.session-tab .tab-title { min-width:24px; flex:1 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.session-strip { height:46px; min-height:46px; flex-basis:46px; }
-.app-titlebar .window-menu-button { color:var(--text-soft); }
-.app-titlebar .window-menu-button:hover { color:var(--text); background:var(--surface-muted); }
-.app-titlebar .window-menu-dropdown { color:var(--text); border-color:var(--border); background:var(--sidebar); }
-.app-titlebar .window-menu-dropdown button { color:var(--text-soft); }
-.app-titlebar .window-menu-dropdown button:hover { color:var(--text); background:var(--surface-muted); }
-.session-strip { position:relative; z-index:11; border-bottom:1px solid #ffffff12; background:linear-gradient(180deg,#20262de8,#11161bdc); box-shadow:0 8px 24px #0004,inset 0 1px #ffffff12; -webkit-backdrop-filter:blur(22px) saturate(150%); backdrop-filter:blur(22px) saturate(150%); }
-.app-titlebar { border-color:#ffffff12; background:linear-gradient(180deg,#20262de8,#11161bdc); }
-.session-tab { min-height:34px; gap:8px; margin:5px 3px; padding:0 9px; border:1px solid #ffffff0b; border-radius:9px; color:#aeb8c3; background:linear-gradient(180deg,#ffffff0b,#ffffff04); box-shadow:inset 0 1px #ffffff0a,0 2px 5px #0002; transition:background .18s ease,border-color .18s ease,color .18s ease,box-shadow .18s ease,transform .18s ease; }
-.session-tab:hover { color:#e8eef3; border-color:#ffffff20; background:linear-gradient(180deg,#ffffff14,#ffffff08); box-shadow:inset 0 1px #ffffff14,0 4px 9px #0003; }
-.session-tab-active,.app-titlebar .session-tab-active { color:#f2f8f2; border-color:#55d77a45; background:linear-gradient(180deg,#16472fd9,#102b20d9); box-shadow:inset 0 1px #a4ffc124,inset 0 -1px #0004,0 3px 10px #00a73d20; }
-.session-tab-active:hover,.app-titlebar .session-tab-active:hover { color:#fff; border-color:#69ec8a70; background:linear-gradient(180deg,#1b5739e8,#123824e8); }
-.session-tab-active { box-shadow:inset 0 1px #a4ffc124,inset 0 -1px #0004,0 3px 10px #00a73d20; }
-.session-tab button { width:21px; height:21px; flex:0 0 21px; border:0; border-radius:6px; color:#82908a; background:transparent; }
-.session-tab button:hover { color:#fff; background:#ffffff18; }
-.tab-live-dot.connected { box-shadow:0 0 9px #66f28a99,0 0 0 3px #66f28a20; }
-.new-tab-button,.app-titlebar .new-tab-button { width:31px; height:31px; flex:0 0 31px; align-self:center; margin:0 4px; border:1px solid #ffffff14; border-radius:9px; color:#c0ccd2; background:linear-gradient(180deg,#ffffff11,#ffffff06); box-shadow:inset 0 1px #ffffff12,0 2px 6px #0003; transition:all .18s ease; }
-.new-tab-button:hover,.app-titlebar .new-tab-button:hover { color:#fff; border-color:#66e58a60; background:linear-gradient(180deg,#ffffff20,#ffffff0a); box-shadow:inset 0 1px #ffffff20,0 4px 10px #0004; }
-.window-menu-button,.app-titlebar .window-menu-button { border:1px solid transparent; border-radius:8px; color:#b9c4cc; }
-.window-menu-button:hover,.window-menu-button[aria-expanded="true"],.app-titlebar .window-menu-button:hover,.app-titlebar .window-menu-button[aria-expanded="true"] { border-color:#ffffff16; color:#f1f6f8; background:#ffffff0c; }
-.window-menu-dropdown,.app-titlebar .window-menu-dropdown { border-color:#ffffff24; border-radius:11px; color:#e3ebef; background:linear-gradient(145deg,#242c32f2,#14191ff2); box-shadow:0 18px 44px #0009,inset 0 1px #ffffff12; -webkit-backdrop-filter:blur(24px) saturate(145%); backdrop-filter:blur(24px) saturate(145%); }
-.window-menu-dropdown button,.app-titlebar .window-menu-dropdown button { color:#c0cbd1; }
-.window-menu-dropdown button:hover,.app-titlebar .window-menu-dropdown button:hover { color:#fff; background:#ffffff10; }
-.app-shell .modal-backdrop { background:#030605a6; -webkit-backdrop-filter:blur(8px) saturate(115%); backdrop-filter:blur(8px) saturate(115%); }
-.app-shell .sessions-popover,.app-shell .settings-popover,.app-shell .connection-modal,.app-shell .about-modal,.app-shell .sftp-modal { border-color:#ffffff24; background:linear-gradient(145deg,#283039ed 0%,#1a2027ed 48%,#14191fed 100%); box-shadow:0 30px 90px #000b,0 8px 24px #0006,inset 0 1px #ffffff1c,inset 1px 0 #ffffff08; -webkit-backdrop-filter:blur(28px) saturate(150%); backdrop-filter:blur(28px) saturate(150%); }
-.app-shell .sessions-popover,.app-shell .settings-popover { color:#e3eaf0; }
-.app-shell .sessions-popover-heading,.app-shell .settings-title,.app-shell .settings-select { color:#e9eef2; }
-.app-shell .sessions-popover-heading button,.app-shell .settings-select select,.app-shell .sessions-popover .search-box { border-color:#ffffff20; background:linear-gradient(180deg,#ffffff0d,#ffffff06); box-shadow:inset 0 1px #ffffff0a; }
-.app-shell .sessions-popover-heading button:hover,.app-shell .settings-select select:focus { border-color:#69d78b70; background:#ffffff12; }
-.app-shell .saved-session-row:hover,.app-shell .saved-session.active { background:#ffffff0d; box-shadow:inset 0 1px #ffffff08; }
-.app-shell .connection-modal,.app-shell .about-modal,.app-shell .sftp-modal { border-radius:18px; }
-.app-shell .modal-icon,.app-shell .about-mark { border:1px solid #ffffff16; color:#b9f1c8; background:linear-gradient(145deg,#ffffff18,#ffffff08); box-shadow:inset 0 1px #ffffff14,0 5px 12px #0003; }
-.app-shell .field-label input,.app-shell .secondary-button,.app-shell .wallpaper-actions button { border-color:#ffffff20; background:linear-gradient(180deg,#ffffff0d,#ffffff06); box-shadow:inset 0 1px #ffffff0a; }
-.app-shell .field-label input:focus { border-color:#69d78b85; box-shadow:0 0 0 3px #69d78b20,inset 0 1px #ffffff0a; }
-.app-shell .secondary-button:hover,.app-shell .wallpaper-actions button:hover { border-color:#ffffff38; background:#ffffff14; }
-.app-shell .connection-modal .primary-button,.app-shell .modal-submit { color:#07140b; border:1px solid #8bffad80; background:linear-gradient(180deg,#9dffb5,#61da85); box-shadow:inset 0 1px #ffffffa6,0 5px 14px #00a63d35; }
-.app-shell .connection-modal .primary-button:hover,.app-shell .modal-submit:hover { color:#041008; background:linear-gradient(180deg,#b4ffc5,#7be99a); box-shadow:inset 0 1px #ffffffc7,0 7px 18px #00a63d45; }
-.app-shell .modal-close { border-color:#ffffff20; background:linear-gradient(180deg,#ffffff12,#ffffff07); box-shadow:inset 0 1px #ffffff0c; }
-.app-shell .modal-close:hover { border-color:#ffffff38; background:#ffffff18; }
-.about-update { display:flex; flex-direction:column; align-items:center; gap:9px; margin:15px 0; }
-.about-update .secondary-button,.about-update .primary-button { min-height:34px; }
-.update-message,.update-error { max-width:280px; margin:0; font-size:10px; line-height:1.6; overflow-wrap:anywhere; }
-.update-message { color:var(--text-soft); }
-.update-error { color:#ffaaa3; }
-.update-toast {
-  position:fixed;
-  z-index:4;
-  top:58px;
-  right:18px;
-  width:min(360px,calc(100vw - 28px));
-  display:grid;
-  grid-template-columns:34px minmax(0,1fr) 24px;
-  align-items:start;
-  gap:11px;
-  padding:13px;
-  border:1px solid var(--border);
-  border-radius:14px;
-  color:var(--text);
-  background:var(--sidebar);
-  box-shadow:0 18px 48px #0007,inset 0 1px #ffffff18;
-  -webkit-backdrop-filter:blur(24px) saturate(145%);
-  backdrop-filter:blur(24px) saturate(145%);
-}
-.update-toast-icon { width:34px; height:34px; display:grid; place-items:center; border-radius:10px; color:var(--accent); background:var(--surface-muted); }
-.update-toast-copy { min-width:0; display:flex; flex-direction:column; gap:4px; padding-top:1px; }
-.update-toast-copy strong { color:var(--text); font-size:11px; font-weight:600; }
-.update-toast-copy span { color:var(--text-soft); font-size:10px; }
-.update-toast-action { align-self:flex-start; margin:3px 0 0; padding:0; border:0; color:var(--accent); background:transparent; font-size:10px; font-weight:600; }
-.update-toast-action:hover { text-decoration:underline; }
-.update-toast-close { width:24px; height:24px; display:grid; place-items:center; padding:0; border:0; border-radius:7px; color:var(--text-faint); background:transparent; }
-.update-toast-close:hover { color:var(--text); background:var(--surface-muted); }
-.app-shell .terminal-stage.terminal-macos-glass:not(.has-wallpaper) {
-  margin:14px 16px 10px;
-  border-color:#dce8f229;
-  border-radius:16px;
-  background:linear-gradient(145deg,#202a39,#141b26);
-  box-shadow:0 12px 36px #05091280,inset 0 1px #ffffff18;
-  -webkit-backdrop-filter:blur(26px) saturate(155%);
-  backdrop-filter:blur(26px) saturate(155%);
-}
+button:disabled { cursor: not-allowed; opacity: .55; }
+:focus-visible { outline: 2px solid var(--accent, #2c7d54); outline-offset: 2px; }
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong, #cbd6c9) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-thumb { background: var(--border-strong, #cbd6c9); border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+
 .app-shell {
-  --dialog-overlay:#17201a80;
-  --dialog-shadow:0 22px 70px #17201a35;
-  --dialog-backdrop-filter:blur(3px);
-  --dialog-surface-filter:none;
-  --dialog-error:#a34e47;
-  --dialog-error-background:#fff7f5;
-  --dialog-error-border:#efd7d3;
-  --dialog-warning:#8a6b22;
-  --dialog-warning-background:#fbf4df;
-  --dialog-warning-border:#e3d39a;
+  --canvas: #f2f5f0;
+  --sidebar: #fafbf8;
+  --surface: #ffffff;
+  --surface-muted: #edf1ea;
+  --text: #202a24;
+  --text-soft: #5b6a60;
+  --text-faint: #8b9a8e;
+  --border: #e0e7dd;
+  --border-strong: #cbd6c9;
+  --accent: #2c7d54;
+  --accent-soft: #e3f1e7;
+  --accent-bright: #4fae78;
+  --success: #2e9e63;
+  --warning: #b5812a;
+  --warning-soft: #fbf3df;
+  --danger: #bd4f48;
+  --danger-soft: #fcece9;
+  --danger-border: #eec9c4;
+  --overlay: #0c1712a6;
+  --shadow-sm: 0 1px 2px #172b1f12, 0 3px 10px #172b1f0a;
+  --shadow-md: 0 14px 38px #10201724, 0 3px 10px #10201712;
+  --shadow-lg: 0 30px 90px #0b16114d, 0 8px 24px #0b161129;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --mono: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --welcome-bg: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f4f7f0 52%, #eaf0e6 100%);
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--canvas);
+  color-scheme: light;
 }
 .app-shell.appearance-dark {
-  --dialog-overlay:#030605a6;
-  --dialog-shadow:0 28px 80px #0009;
-  --dialog-error:#ffaaa3;
-  --dialog-error-background:#271614;
-  --dialog-error-border:#5d302d;
-  --dialog-warning:#e6d39a;
-  --dialog-warning-background:#211c10;
-  --dialog-warning-border:#66572e;
-}
-.app-shell .modal-backdrop {
-  background:var(--dialog-overlay);
-  -webkit-backdrop-filter:var(--dialog-backdrop-filter);
-  backdrop-filter:var(--dialog-backdrop-filter);
-}
-.app-shell .sessions-popover,.app-shell .settings-popover,.app-shell .connection-modal,.app-shell .about-modal,.app-shell .sftp-modal {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--sidebar);
-  box-shadow:var(--dialog-shadow);
-  -webkit-backdrop-filter:var(--dialog-surface-filter);
-  backdrop-filter:var(--dialog-surface-filter);
-}
-.app-shell .sessions-popover-heading,.app-shell .settings-title,.app-shell .settings-select,.app-shell .modal-header h2,.app-shell .about-modal h2,.app-shell .sftp-heading h2 {
-  color:var(--text);
-}
-.app-shell .sessions-popover-heading button,.app-shell .settings-select select,.app-shell .sessions-popover .search-box {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--surface);
-  box-shadow:none;
-}
-.app-shell .sessions-popover-heading button { color:var(--accent); }
-.app-shell .sessions-popover-heading button:hover,.app-shell .settings-select select:focus { border-color:var(--accent); background:var(--surface-muted); }
-.app-shell .settings-select select option { color:var(--text); background:var(--surface); }
-.app-shell .sessions-popover .search-box input,.app-shell .field-label input,.app-shell .sftp-path-form input { color:var(--text); }
-.app-shell .sessions-popover .search-box input::placeholder,.app-shell .field-label input::placeholder { color:var(--text-faint); }
-.app-shell .saved-session { color:var(--text-soft); }
-.app-shell .saved-session-copy strong { color:var(--text); }
-.app-shell .saved-session-copy small,.app-shell .sessions-footnote,.app-shell .sessions-empty { color:var(--text-faint); }
-.app-shell .saved-session-row:hover,.app-shell .saved-session.active { background:var(--surface-muted); box-shadow:none; }
-.app-shell .sessions-divider { background:var(--border); }
-.app-shell .saved-session-delete,.app-shell .saved-session-edit { color:var(--text-faint); }
-.app-shell .saved-session-delete:hover { color:var(--dialog-error); background:var(--dialog-error-background); }
-.app-shell .connection-modal,.app-shell .about-modal,.app-shell .sftp-modal { border-radius:18px; }
-.app-shell .modal-icon,.app-shell .about-mark {
-  border:1px solid var(--border);
-  color:var(--accent);
-  background:var(--surface-muted);
-  box-shadow:none;
-}
-.app-shell .eyebrow,.app-shell .connection-modal .eyebrow { color:var(--text-faint); }
-.app-shell .field-label { color:var(--text-soft); }
-.app-shell .field-label input {
-  border-color:var(--border);
-  background:var(--surface);
-}
-.app-shell .field-label input:focus,.app-shell .sftp-path-form:focus-within {
-  border-color:var(--accent);
-  box-shadow:0 0 0 3px var(--surface-muted);
-}
-.app-shell .credential-note,.app-shell .about-description,.app-shell .about-author,.app-shell .fingerprint-arrow { color:var(--text-soft); }
-.app-shell .credential-note svg { color:var(--accent); }
-.app-shell .modal-actions,.app-shell .about-credits,.app-shell .sftp-header,.app-shell .sftp-toolbar,.app-shell .sftp-footer { border-color:var(--border); }
-.app-shell .secondary-button {
-  color:var(--text-soft);
-  border-color:var(--border);
-  background:var(--surface);
-  box-shadow:none;
-}
-.app-shell .secondary-button:hover { color:var(--text); border-color:var(--accent); background:var(--surface-muted); }
-.app-shell .connection-modal .primary-button,.app-shell .about-modal .primary-button,.app-shell .modal-submit {
-  color:var(--canvas);
-  border:1px solid var(--accent);
-  background:var(--accent);
-  box-shadow:none;
-}
-.app-shell .connection-modal .primary-button:hover,.app-shell .about-modal .primary-button:hover,.app-shell .modal-submit:hover {
-  color:var(--canvas);
-  background:var(--accent);
-  border-color:var(--accent);
-  box-shadow:none;
-  filter:brightness(1.08);
-}
-.app-shell .modal-close {
-  color:var(--text-soft);
-  border-color:var(--border);
-  background:var(--surface);
-  box-shadow:none;
-}
-.app-shell .modal-close:hover { color:var(--text); border-color:var(--accent); background:var(--surface-muted); }
-.app-shell .sftp-toolbar { background:var(--sidebar); }
-.app-shell .sftp-tool-button,.app-shell .sftp-path-form {
-  color:var(--text-soft);
-  border-color:var(--border);
-  background:var(--surface);
-}
-.app-shell .sftp-tool-button:hover:not(:disabled) { color:var(--accent); border-color:var(--accent); }
-.app-shell .sftp-path-form input { background:transparent; }
-.app-shell .sftp-path-form button { color:var(--text-soft); border-color:var(--border); }
-.app-shell .sftp-columns { color:var(--text-faint); background:var(--surface-muted); }
-.app-shell .sftp-entry { color:var(--text-soft); border-color:var(--border); }
-.app-shell .sftp-entry:hover { background:var(--surface-muted); }
-.app-shell .sftp-entry-name { color:var(--accent); }
-.app-shell .sftp-entry-name span { color:var(--text); }
-.app-shell .sftp-entry-size,.app-shell .sftp-entry-actions button,.app-shell .sftp-empty,.app-shell .sftp-footer { color:var(--text-faint); }
-.app-shell .sftp-entry-actions button:hover { color:var(--dialog-error); background:var(--dialog-error-background); }
-.app-shell .form-error,.app-shell .sftp-error,.app-shell .update-error,.app-shell .wallpaper-error { color:var(--dialog-error); }
-.app-shell .sftp-error {
-  border-color:var(--dialog-error-border);
-  background:var(--dialog-error-background);
-}
-.app-shell .host-fingerprint {
-  color:var(--accent);
-  border-color:var(--border);
-  background:var(--surface);
-}
-.app-shell .known-fingerprint {
-  color:var(--dialog-error);
-  border-color:var(--dialog-error-border);
-  background:var(--dialog-error-background);
-}
-.app-shell .fingerprint-arrow { color:var(--text-soft); }
-.app-shell .fingerprint-confirm {
-  color:var(--dialog-warning);
-  border-color:var(--dialog-warning-border);
-  background:var(--dialog-warning-background);
-}
-.app-shell .fingerprint-confirm code { color:var(--dialog-warning); }
-.app-shell .test-status { color:var(--accent-bright); }
-.app-shell .delete-profile-modal .about-mark {
-  color:var(--dialog-error);
-  border-color:var(--dialog-error-border);
-  background:var(--dialog-error-background);
-}
-.app-shell .danger-button {
-  color:#fff;
-  border-color:#813d39;
-  background:#8f3934;
-}
-.app-shell .danger-button:hover:not(:disabled) { background:#a6443e; }
-@media (prefers-reduced-motion: reduce) {
-  .session-tab,.new-tab-button,.app-titlebar .new-tab-button,.local-session-button,.local-session-cta { transition:none; }
-}
-.app-shell.appearance-light .session-strip,.app-shell.appearance-light .app-titlebar {
-  border-color:var(--border);
-  background:var(--sidebar);
-  box-shadow:none;
-  -webkit-backdrop-filter:none;
-  backdrop-filter:none;
-}
-.app-shell.appearance-light .session-tab {
-  color:var(--text-soft);
-  border-color:transparent;
-  background:transparent;
-  box-shadow:none;
-}
-.app-shell.appearance-light .session-tab:hover {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--surface-muted);
-  box-shadow:none;
-}
-.app-shell.appearance-light .session-tab-active,.app-shell.appearance-light .app-titlebar .session-tab-active {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--surface-muted);
-  box-shadow:inset 0 -2px var(--accent);
-}
-.app-shell.appearance-light .session-tab-active:hover,.app-shell.appearance-light .app-titlebar .session-tab-active:hover {
-  color:var(--text);
-  border-color:var(--accent);
-  background:var(--surface-muted);
-}
-.app-shell.appearance-light .session-tab button { color:var(--text-faint); }
-.app-shell.appearance-light .session-tab button:hover { color:var(--text); background:var(--surface-muted); }
-.app-shell.appearance-light .new-tab-button,.app-shell.appearance-light .app-titlebar .new-tab-button {
-  color:var(--text-soft);
-  border-color:var(--border);
-  background:var(--surface);
-  box-shadow:none;
-}
-.app-shell.appearance-light .new-tab-button:hover,.app-shell.appearance-light .app-titlebar .new-tab-button:hover {
-  color:var(--accent);
-  border-color:var(--accent);
-  background:var(--surface-muted);
-  box-shadow:none;
-}
-.app-shell.appearance-light .window-menu-button,.app-shell.appearance-light .app-titlebar .window-menu-button {
-  color:var(--text-soft);
-  border-color:transparent;
-}
-.app-shell.appearance-light .window-menu-button:hover,.app-shell.appearance-light .window-menu-button[aria-expanded="true"] {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--surface-muted);
-}
-.app-shell.appearance-light .window-menu-dropdown,.app-shell.appearance-light .app-titlebar .window-menu-dropdown {
-  color:var(--text);
-  border-color:var(--border);
-  background:var(--sidebar);
-  box-shadow:0 12px 30px #0002;
-  -webkit-backdrop-filter:none;
-  backdrop-filter:none;
-}
-.app-shell.appearance-light .window-menu-dropdown button,.app-shell.appearance-light .app-titlebar .window-menu-dropdown button { color:var(--text-soft); }
-.app-shell.appearance-light .window-menu-dropdown button:hover,.app-shell.appearance-light .app-titlebar .window-menu-dropdown button:hover {
-  color:var(--text);
-  background:var(--surface-muted);
+  --canvas: #14181a;
+  --sidebar: #1a2022;
+  --surface: #21282a;
+  --surface-muted: #293134;
+  --text: #e8eeea;
+  --text-soft: #aab8b0;
+  --text-faint: #76867c;
+  --border: #303a39;
+  --border-strong: #414d4a;
+  --accent: #6fd39a;
+  --accent-soft: #1c3b2c;
+  --accent-bright: #9ae8b7;
+  --success: #6fd39a;
+  --warning: #e0b866;
+  --warning-soft: #332b18;
+  --danger: #ff938c;
+  --danger-soft: #3a211f;
+  --danger-border: #6a3a36;
+  --overlay: #050907b8;
+  --shadow-sm: 0 1px 2px #0006, 0 3px 10px #0003;
+  --shadow-md: 0 16px 42px #0008;
+  --shadow-lg: 0 32px 96px #000c, 0 8px 26px #0007;
+  --welcome-bg: radial-gradient(ellipse at 50% 42%, #222a2a 0%, #171d1e 55%, #101516 100%);
+  color-scheme: dark;
 }
 
+@keyframes fade-up { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: none; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes blink { to { visibility: hidden; } }
+@keyframes pulse { 50% { opacity: .4; } }
+.spin { animation: spin 1.1s linear infinite; }
+
+/* ---------- 布局与标签栏 ---------- */
+.native-menu-panels { position: static; }
+.app-body { flex: 1; min-height: 0; display: flex; }
+.main-panel { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); }
+.session-strip {
+  position: relative;
+  z-index: 12;
+  flex: 0 0 46px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+}
+.app-titlebar { user-select: none; }
+.session-tabs {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.session-tabs::-webkit-scrollbar { display: none; }
+.session-tab {
+  min-width: 92px;
+  max-width: 230px;
+  height: 34px;
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 7px 0 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--text-soft);
+  font-size: 11px;
+  background: transparent;
+  transition: background .16s ease, color .16s ease, border-color .16s ease;
+}
+.session-tab:hover { color: var(--text); background: var(--surface-muted); }
+.session-tab-active, .session-tab-active:hover {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm), inset 0 -2px var(--accent);
+}
+.tab-title { min-width: 24px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-tab > button {
+  width: 20px; height: 20px; flex: 0 0 20px;
+  display: grid; place-items: center;
+  padding: 0; border: 0; border-radius: 6px;
+  color: var(--text-faint); background: transparent;
+}
+.session-tab > button:hover { color: var(--text); background: var(--surface-muted); }
+.status-dot, .tab-live-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--text-faint); }
+.status-dot.connected, .tab-live-dot.connected { background: var(--success); box-shadow: 0 0 0 3px var(--accent-soft), 0 0 8px var(--accent-soft); }
+.status-dot.connecting, .tab-live-dot.connecting { background: var(--warning); animation: pulse 1.3s ease-in-out infinite; }
+.new-tab-button {
+  width: 30px; height: 30px; flex: 0 0 30px;
+  display: grid; place-items: center;
+  margin: 0 3px; padding: 0;
+  border: 1px dashed var(--border-strong); border-radius: 9px;
+  color: var(--text-soft); background: transparent;
+  transition: color .16s ease, border-color .16s ease, background .16s ease;
+}
+.new-tab-button:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.window-menu-wrap { position: relative; flex: 0 0 auto; display: flex; align-items: center; }
+.window-menu-button {
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  padding: 0; border: 1px solid transparent; border-radius: 9px;
+  color: var(--text-soft); background: transparent;
+}
+.window-menu-button:hover, .window-menu-button[aria-expanded="true"] { color: var(--text); border-color: var(--border); background: var(--surface-muted); }
+.window-menu-dropdown {
+  position: absolute; z-index: 40; top: 36px; right: 0;
+  width: 196px; padding: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--sidebar); box-shadow: var(--shadow-md);
+  animation: fade-up .14s ease-out both;
+}
+.window-menu-dropdown button {
+  width: 100%; min-height: 34px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 10px; border: 0; border-radius: var(--radius-sm);
+  color: var(--text-soft); background: transparent; font-size: 11px; text-align: left;
+}
+.window-menu-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
+.window-menu-divider { height: 1px; margin: 5px 4px; background: var(--border); }
+
+/* ---------- 终端区域 ---------- */
+.terminal-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 14px 16px 16px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--terminal-background, var(--canvas));
+  box-shadow: var(--shadow-sm);
+}
+.terminal-stage.terminal-paper { border-color: #dedfd5; }
+.terminal-stage.terminal-homebrew { border-color: #1c4729; box-shadow: var(--shadow-sm), 0 0 26px #00c8531a; }
+.terminal-stage.terminal-macos-glass:not(.has-wallpaper) {
+  border-color: #ffffff1f;
+  background: linear-gradient(145deg, #202a39, #141b26);
+  box-shadow: var(--shadow-md);
+}
+.terminal-mount { position: absolute; inset: 16px; }
+.terminal-mount .xterm { height: 100%; }
+.terminal-mount .xterm-viewport { scrollbar-width: none; }
+.terminal-mount .xterm-viewport::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.terminal-stage.has-wallpaper { margin: 0; border: 0; border-radius: 0; box-shadow: none; isolation: isolate; }
+.terminal-stage.has-wallpaper::before, .terminal-stage.has-wallpaper::after { position: absolute; inset: 0; content: ""; pointer-events: none; }
+.terminal-stage.has-wallpaper::before { z-index: -2; background-image: var(--wallpaper-image); background-position: center; background-size: cover; background-repeat: no-repeat; }
+.terminal-stage.has-wallpaper::after { z-index: -1; background: var(--terminal-background, var(--canvas)); opacity: var(--wallpaper-overlay-opacity); }
+.terminal-stage.has-wallpaper .terminal-mount { z-index: 0; }
+.terminal-stage.has-wallpaper .terminal-mount .xterm .xterm-viewport { background-color: transparent !important; }
+
+/* ---------- 欢迎页 ---------- */
+.welcome-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; background: var(--welcome-bg); }
+.welcome-stage::before {
+  position: absolute; inset: 0; content: "";
+  opacity: .35;
+  background-image: radial-gradient(var(--border-strong) .6px, transparent .6px);
+  background-size: 18px 18px;
+  -webkit-mask-image: radial-gradient(ellipse at center, #000 10%, transparent 72%);
+  mask-image: radial-gradient(ellipse at center, #000 10%, transparent 72%);
+}
+.welcome-content { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding: 32px 22px; text-align: center; animation: fade-up .55s cubic-bezier(.2,.8,.2,1) both; }
+.welcome-art { position: relative; width: 140px; height: 118px; margin-bottom: 18px; display: grid; place-items: center; }
+.orbit { position: absolute; width: 114px; height: 68px; border: 1px solid var(--border-strong); border-radius: 50%; transform: rotate(-28deg); }
+.orbit-two { width: 92px; height: 94px; border-color: var(--border); transform: rotate(36deg); }
+.welcome-terminal {
+  position: relative; width: 66px; height: 54px;
+  display: flex; align-items: center; padding-left: 14px;
+  border: 1px solid var(--accent); border-radius: 10px;
+  color: var(--accent-bright); background: var(--accent);
+  box-shadow: 0 12px 26px #1d5c3833;
+  font-family: var(--mono); font-size: 19px;
+}
+.welcome-terminal i { position: absolute; right: 14px; bottom: 15px; width: 7px; height: 2px; background: var(--accent-bright); animation: blink 1.2s steps(2, start) infinite; }
+.art-spark { position: absolute; color: var(--accent); font-family: var(--mono); font-size: 18px; }
+.spark-one { top: 4px; right: 16px; }
+.spark-two { bottom: 6px; left: 10px; color: var(--warning); font-size: 28px; }
+.welcome-kicker { display: flex; align-items: center; gap: 8px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; font-weight: 600; letter-spacing: 2px; }
+.welcome-kicker span { width: 18px; height: 1px; background: var(--accent); }
+.welcome-content h2 { margin: 14px 0 10px; color: var(--text); font-size: 34px; font-weight: 650; line-height: 1.24; letter-spacing: -.6px; }
+.welcome-content h2 em { color: var(--accent); font-style: normal; }
+.welcome-content p { margin: 0 0 22px; color: var(--text-soft); font-size: 12px; }
+.welcome-content .runtime-message { max-width: 330px; color: var(--warning); }
+.welcome-footnote { display: flex; align-items: center; gap: 10px; margin-top: 22px; color: var(--text-faint); font-size: 10px; }
+.footnote-line { width: 34px; height: 1px; background: var(--border-strong); }
+.welcome-corner { position: absolute; right: 22px; bottom: 18px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; letter-spacing: 1.5px; }
+.welcome-corner span { color: var(--accent); }
+
+/* ---------- 弹窗骨架 ---------- */
+.modal-backdrop {
+  position: fixed; z-index: 20; inset: 0;
+  display: grid; place-items: center; padding: 22px;
+  background: var(--overlay);
+  -webkit-backdrop-filter: blur(9px) saturate(115%);
+  backdrop-filter: blur(9px) saturate(115%);
+}
+.menu-backdrop { z-index: 24; }
+.delete-profile-backdrop { z-index: 28; }
+.sftp-backdrop { z-index: 22; }
+.connection-modal, .about-modal, .sftp-modal {
+  position: relative;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--sidebar);
+  box-shadow: var(--shadow-lg), inset 0 1px #ffffff0f;
+  animation: fade-up .2s cubic-bezier(.2,.8,.2,1) both;
+}
+.connection-modal { width: min(100%, 448px); max-height: calc(100vh - 44px); overflow-y: auto; padding: 24px; }
+.about-modal { width: min(100%, 372px); padding: 30px 26px 24px; text-align: center; }
+.menu-dialog { position: relative; z-index: 1; max-height: calc(100vh - 44px); overflow-y: auto; }
+.sessions-popover, .settings-popover {
+  position: relative; top: auto; left: auto; right: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  color: var(--text); background: var(--sidebar);
+  box-shadow: var(--shadow-lg);
+}
+.modal-header { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+.modal-icon { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 10px; color: var(--accent); background: var(--accent-soft); }
+.eyebrow { color: var(--text-faint); font-family: var(--mono); font-size: 9px; font-weight: 600; letter-spacing: 1.6px; }
+.modal-header h2, .sftp-heading h2 { margin: 3px 0 0; color: var(--text); font-size: 17px; font-weight: 650; }
+.icon-button { display: grid; place-items: center; padding: 0; border: 0; color: var(--text-faint); background: transparent; }
+.modal-close {
+  position: absolute; top: 16px; right: 16px;
+  width: 30px; height: 30px;
+  border: 1px solid var(--border); border-radius: 9px;
+  color: var(--text-soft); background: var(--surface);
+  transition: color .16s ease, border-color .16s ease, background .16s ease, transform .16s ease;
+}
+.modal-close:hover { color: var(--text); border-color: var(--accent); background: var(--surface-muted); transform: rotate(90deg); }
+.about-modal .modal-close { top: 14px; right: 14px; }
+
+/* ---------- 表单控件 ---------- */
+.connection-form { display: flex; flex-direction: column; gap: 14px; }
+.field-label { display: flex; flex-direction: column; gap: 7px; color: var(--text-soft); font-size: 11px; font-weight: 500; }
+.field-label input, .field-label textarea.private-key-input, .sftp-path-form input, .settings-select select, .search-box input {
+  color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); outline: none;
+  border-radius: var(--radius-sm); font-size: 11px;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.field-label input { width: 100%; height: 38px; padding: 0 11px; }
+.field-label textarea.private-key-input { width: 100%; min-height: 96px; padding: 10px 11px; font-family: var(--mono); font-size: 10px; line-height: 1.55; resize: vertical; }
+.field-label input:focus, .field-label textarea.private-key-input:focus, .sftp-path-form:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.field-label input::placeholder, .field-label textarea.private-key-input::placeholder, .search-box input::placeholder { color: var(--text-faint); }
+.form-row { display: flex; gap: 10px; }
+.grow-field { flex: 1; min-width: 0; }
+.port-field { width: 96px; flex: 0 0 96px; }
+.auth-method-switch { display: flex; gap: 6px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
+.auth-method-option { flex: 1; min-height: 30px; border: 0; border-radius: 7px; color: var(--text-soft); background: transparent; font-size: 11px; transition: color .16s ease, background .16s ease; }
+.auth-method-option:hover { color: var(--text); }
+.auth-method-option.active { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm); font-weight: 600; }
+.form-error, .update-error, .sftp-error, .wallpaper-error { color: var(--danger); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
+.form-error { margin: -4px 0 0; }
+.test-status { margin: -4px 0 0; color: var(--success); font-size: 10px; }
+.credential-note { display: flex; align-items: center; gap: 7px; color: var(--text-faint); font-size: 10px; }
+.credential-note svg { color: var(--accent); }
+.fingerprint-confirm { display: flex; flex-direction: column; gap: 9px; padding: 11px; border: 1px solid var(--warning); border-radius: var(--radius-sm); color: var(--text); background: var(--warning-soft); font-size: 10px; overflow-wrap: anywhere; }
+.fingerprint-confirm code, .host-fingerprint, .known-fingerprint code { font-family: var(--mono); }
+.fingerprint-confirm code { color: var(--warning); }
+.hidden-file-input { display: none; }
+
+/* ---------- 按钮 ---------- */
+.primary-button, .secondary-button, .danger-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 38px; padding: 0 15px; border-radius: 10px;
+  font-size: 11px; font-weight: 600;
+  transition: filter .16s ease, background .16s ease, border-color .16s ease, transform .16s ease;
+}
+.primary-button { border: 1px solid transparent; color: var(--canvas); background: var(--accent); box-shadow: 0 3px 10px #1c5c3826; }
+.primary-button:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+.primary-button:active:not(:disabled) { transform: translateY(0); }
+.secondary-button { border: 1px solid var(--border); color: var(--text-soft); background: var(--surface); }
+.secondary-button:hover:not(:disabled) { color: var(--text); border-color: var(--accent); background: var(--surface-muted); }
+.danger-button { border: 1px solid transparent; color: #fff; background: var(--danger); }
+.danger-button:hover:not(:disabled) { filter: brightness(1.08); }
+.danger-button:disabled { cursor: wait; }
+.modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--border); }
+.modal-submit { min-height: 38px; }
+
+/* ---------- 会话列表 ---------- */
+.sessions-popover { width: 328px; display: flex; flex-direction: column; padding: 12px; }
+.sessions-popover-heading { display: flex; align-items: center; justify-content: space-between; padding: 2px 2px 10px; color: var(--text); font-size: 12px; font-weight: 650; }
+.sessions-popover-heading button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--accent); background: var(--surface); font-size: 10px; font-weight: 600; }
+.sessions-popover-heading button:hover { border-color: var(--accent); background: var(--accent-soft); }
+.local-session-button {
+  width: 100%; min-height: 70px;
+  display: flex; align-items: center; gap: 11px;
+  margin: 0 0 6px; padding: 10px;
+  border: 1px solid var(--accent); border-radius: var(--radius-md);
+  color: var(--text); text-align: left;
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface));
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+.local-session-button:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
+.local-session-button:active { transform: translateY(0) scale(.99); }
+.local-session-icon { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 10px; color: var(--accent); background: var(--surface); }
+.local-session-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.local-session-copy strong { color: var(--text); font-size: 11px; font-weight: 650; }
+.local-session-copy small { color: var(--text-soft); font-size: 9px; line-height: 1.4; }
+.local-session-cta { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--accent); background: var(--surface); font-size: 9px; font-weight: 600; white-space: nowrap; }
+.sessions-divider { height: 1px; margin: 8px 0; background: var(--border); }
+.search-box { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text-faint); }
+.search-box svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.search-box input { width: 100%; min-width: 0; border: 0; background: transparent; }
+.session-search { margin: 0 0 8px; }
+.saved-session-list { min-height: 0; max-height: min(280px, calc(100vh - 250px)); flex: 0 1 280px; overflow-y: auto; }
+.saved-session-row { display: flex; align-items: center; border-radius: var(--radius-sm); }
+.saved-session-row:hover { background: var(--surface-muted); }
+.saved-session { min-width: 0; min-height: 44px; flex: 1; display: flex; align-items: center; gap: 10px; padding: 5px 8px; border: 0; color: var(--text-soft); text-align: left; background: transparent; }
+.saved-session-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.saved-session-copy strong, .saved-session-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saved-session-copy strong { color: var(--text); font-size: 11px; font-weight: 600; }
+.saved-session-copy small { color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
+.saved-session-edit, .saved-session-delete { width: 28px; height: 28px; flex: 0 0 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; color: var(--text-faint); background: transparent; }
+.saved-session-edit:hover { color: var(--accent); background: var(--surface-muted); }
+.saved-session-delete:hover { color: var(--danger); background: var(--danger-soft); }
+.sessions-empty { padding: 22px 8px; color: var(--text-faint); text-align: center; font-size: 10px; }
+.sessions-footnote { padding: 10px 4px 2px; border-top: 1px solid var(--border); color: var(--text-faint); font-size: 9px; }
+
+/* ---------- 外观设置 ---------- */
+.settings-popover { width: 268px; padding: 16px; }
+.settings-title { margin-bottom: 12px; color: var(--text); font-size: 12px; font-weight: 650; }
+.settings-select { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; color: var(--text-soft); font-size: 11px; }
+.settings-select select { width: 142px; height: 32px; padding: 0 8px; }
+.wallpaper-setting { display: flex; flex-direction: column; gap: 9px; margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--border); color: var(--text-soft); font-size: 10px; }
+.wallpaper-actions { display: flex; gap: 7px; }
+.wallpaper-actions button { min-height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text); background: var(--surface); font-size: 10px; }
+.wallpaper-actions button:hover { border-color: var(--accent); color: var(--accent); }
+.wallpaper-opacity { display: flex; flex-direction: column; gap: 7px; }
+.wallpaper-opacity span { display: flex; justify-content: space-between; color: var(--text-soft); }
+.wallpaper-opacity strong { color: var(--accent); font-weight: 650; }
+.wallpaper-opacity input { width: 100%; accent-color: var(--accent); }
+.wallpaper-hint { color: var(--text-faint); font-size: 9px; }
+
+/* ---------- 关于 / 指纹信任 / 删除确认 ---------- */
+.about-mark { width: 52px; height: 52px; display: grid; place-items: center; margin: 4px auto 14px; border: 1px solid var(--border); border-radius: 14px; color: var(--accent); background: var(--accent-soft); }
+.about-modal h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.4px; }
+.about-version { margin: 7px 0 16px; color: var(--text-faint); font-family: var(--mono); font-size: 10px; }
+.about-description { max-width: 280px; margin: 0 auto; color: var(--text-soft); font-size: 11px; line-height: 1.75; }
+.about-author { margin: 14px 0 0; color: var(--text-soft); font-size: 10px; }
+.about-credits { margin: 18px 0 14px; padding-top: 14px; border-top: 1px solid var(--border); color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
+.about-close { min-width: 84px; }
+.about-update { display: flex; flex-direction: column; align-items: center; gap: 10px; margin: 16px 0 4px; }
+.about-update .secondary-button, .about-update .primary-button { min-height: 34px; }
+.update-message, .update-error { max-width: 290px; margin: 0; font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
+.update-message { color: var(--text-soft); }
+.update-download-path { font-family: var(--mono); word-break: break-all; }
+.trust-modal { text-align: left; }
+.trust-modal .about-mark { margin-left: 0; }
+.host-fingerprint { display: block; margin-top: 14px; padding: 12px; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--accent); background: var(--surface); font-size: 11px; }
+.known-fingerprint { display: flex; flex-direction: column; gap: 5px; margin-top: 14px; padding: 10px 12px; overflow-wrap: anywhere; border: 1px solid var(--danger-border); border-radius: var(--radius-sm); color: var(--danger); background: var(--danger-soft); font-size: 10px; }
+.fingerprint-arrow { display: block; margin-top: 11px; color: var(--text-soft); font-size: 10px; }
+.trust-actions { justify-content: flex-end; }
+.delete-profile-modal { text-align: left; }
+.delete-profile-modal .about-mark { margin-left: 0; color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
+.delete-profile-modal .about-description { margin: 12px 0 0; }
+.delete-profile-error { margin-top: 12px; }
+.delete-profile-actions { margin-top: 18px; }
+
+/* ---------- 更新提示 ---------- */
+.update-toast {
+  position: fixed; z-index: 30; top: 58px; right: 18px;
+  width: min(360px, calc(100vw - 28px));
+  display: grid; grid-template-columns: 36px minmax(0,1fr) 24px;
+  align-items: start; gap: 11px; padding: 13px;
+  border: 1px solid var(--border); border-radius: 14px;
+  color: var(--text); background: var(--sidebar);
+  box-shadow: var(--shadow-md);
+  animation: fade-up .25s ease-out both;
+}
+.update-toast-icon { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; color: var(--accent); background: var(--accent-soft); }
+.update-toast-copy { min-width: 0; display: flex; flex-direction: column; gap: 4px; padding-top: 1px; }
+.update-toast-copy strong { color: var(--text); font-size: 11px; font-weight: 650; }
+.update-toast-copy span { color: var(--text-soft); font-size: 10px; }
+.update-toast-action { align-self: flex-start; margin: 3px 0 0; padding: 0; border: 0; color: var(--accent); background: transparent; font-size: 10px; font-weight: 650; }
+.update-toast-action:hover { text-decoration: underline; }
+.update-toast-close { width: 24px; height: 24px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; color: var(--text-faint); background: transparent; }
+.update-toast-close:hover { color: var(--text); background: var(--surface-muted); }
+
+/* ---------- SFTP 文件面板 ---------- */
+.sftp-modal { width: min(100%, 720px); height: min(720px, calc(100vh - 44px)); min-height: 320px; display: flex; flex-direction: column; overflow: hidden; }
+.sftp-header { position: relative; min-height: 74px; display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+.sftp-toolbar { display: flex; align-items: center; gap: 8px; padding: 11px 16px; border-bottom: 1px solid var(--border); background: var(--surface-muted); }
+.sftp-tool-button { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-soft); background: var(--surface); }
+.sftp-tool-button:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+.sftp-up-icon { transform: rotate(90deg); }
+.sftp-path-form { flex: 1; min-width: 0; height: 34px; display: flex; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.sftp-path-form input { flex: 1; min-width: 0; height: 100%; padding: 0 10px; border: 0; background: transparent; font-family: var(--mono); }
+.sftp-path-form button { width: 32px; height: 100%; display: grid; place-items: center; border: 0; border-left: 1px solid var(--border); border-radius: 0 7px 7px 0; color: var(--text-soft); background: transparent; }
+.sftp-open-icon { transform: rotate(-90deg); }
+.sftp-columns, .sftp-entry { display: grid; grid-template-columns: minmax(0,1fr) 100px 84px; gap: 8px; align-items: center; }
+.sftp-columns { padding: 8px 20px; border-bottom: 1px solid var(--border); color: var(--text-faint); font-size: 9px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase; }
+.sftp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 12px 12px; }
+.sftp-entry { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text); text-align: left; background: transparent; }
+.sftp-entry:hover { background: var(--surface-muted); border-color: var(--border); }
+.sftp-entry-name { display: flex; align-items: center; gap: 9px; min-width: 0; color: var(--accent); }
+.sftp-entry-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 11px; }
+.sftp-entry-size { color: var(--text-faint); font-family: var(--mono); font-size: 10px; }
+.sftp-entry-actions { display: flex; justify-content: flex-end; gap: 2px; }
+.sftp-entry-actions button { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; color: var(--text-faint); background: transparent; }
+.sftp-entry-actions button:hover { color: var(--accent); background: var(--accent-soft); }
+.sftp-entry-actions button:last-child:hover { color: var(--danger); background: var(--danger-soft); }
+.sftp-empty { padding: 30px 10px; color: var(--text-faint); text-align: center; font-size: 11px; }
+.sftp-error { margin: 10px 16px; padding: 9px 11px; border: 1px solid var(--danger-border); border-radius: var(--radius-sm); background: var(--danger-soft); }
+.sftp-footer { padding: 10px 18px; border-top: 1px solid var(--border); color: var(--text-faint); font-size: 9px; }
+
+/* ---------- 响应式与动效偏好 ---------- */
+@media (max-width: 760px) {
+  .terminal-stage { margin: 10px; }
+  .terminal-mount { inset: 10px; }
+  .welcome-content h2 { font-size: 28px; }
+  .welcome-art { transform: scale(.88); margin-bottom: 8px; }
+  .sftp-columns, .sftp-entry { grid-template-columns: minmax(0,1fr) 68px 68px; gap: 4px; }
+  .sftp-columns { padding: 8px 12px; }
+  .sftp-header { padding: 13px; }
+  .sftp-toolbar { gap: 5px; padding: 9px; }
+  .connection-modal { padding: 18px; }
+  .modal-actions { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
 </style>
