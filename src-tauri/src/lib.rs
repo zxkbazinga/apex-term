@@ -391,7 +391,7 @@ fn local_start(
         .0
         .lock()
         .map_err(|_| "本地终端会话状态异常".to_string())?
-        .insert(session_id.clone(), session);
+        .insert(session_id.clone(), Arc::clone(&session));
 
     let sessions = sessions.0.clone();
     thread::spawn(move || {
@@ -417,11 +417,26 @@ fn local_start(
                 }
             }
         }
-        if let Ok(mut sessions) = sessions.lock() {
-            sessions.remove(&session_id);
+        // 只有会话表里仍然是本线程创建的那份会话时，才清理并通知前端。
+        // 重连（local_stop -> local_start）时旧线程会在新会话建立后才读到 EOF，
+        // 若此处无条件 remove/emit，会误删新会话并把新会话标记为断开。
+        let is_current = if let Ok(mut sessions) = sessions.lock() {
+            if sessions
+                .get(&session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                sessions.remove(&session_id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_current {
+            let ended_event_name = format!("local-session-ended-{session_id}");
+            let _ = app.emit(&ended_event_name, "本地 Shell 已退出");
         }
-        let ended_event_name = format!("local-session-ended-{session_id}");
-        let _ = app.emit(&ended_event_name, "本地 Shell 已退出");
     });
     Ok(())
 }
@@ -517,6 +532,40 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     ))
 }
 
+/// 生成 OpenSSH `ssh-keygen -lf` 风格的 base64 指纹（不带 padding）。
+/// 不引入额外依赖，SHA256 的 32 字节即可编码为 43 个字符。
+fn base64_encode_no_pad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut index = 0;
+    while index + 3 <= input.len() {
+        let value = ((input[index] as u32) << 16)
+            | ((input[index + 1] as u32) << 8)
+            | input[index + 2] as u32;
+        output.push(TABLE[((value >> 18) & 63) as usize] as char);
+        output.push(TABLE[((value >> 12) & 63) as usize] as char);
+        output.push(TABLE[((value >> 6) & 63) as usize] as char);
+        output.push(TABLE[(value & 63) as usize] as char);
+        index += 3;
+    }
+    match input.len() - index {
+        1 => {
+            let value = (input[index] as u32) << 16;
+            output.push(TABLE[((value >> 18) & 63) as usize] as char);
+            output.push(TABLE[((value >> 12) & 63) as usize] as char);
+        }
+        2 => {
+            let value = ((input[index] as u32) << 16) | ((input[index + 1] as u32) << 8);
+            output.push(TABLE[((value >> 18) & 63) as usize] as char);
+            output.push(TABLE[((value >> 12) & 63) as usize] as char);
+            output.push(TABLE[((value >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    output
+}
+
 fn connect_authenticated_ssh(
     host: &str,
     port: u16,
@@ -585,15 +634,24 @@ fn connect_authenticated_ssh(
             format!("SSH 握手失败：{error}")
         }
     })?;
-    let fingerprint = session
-        .host_key_hash(ssh2::HashType::Sha256)
-        .ok_or_else(|| "无法读取 SSH 主机指纹".to_string())?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let fingerprint = format!("SHA256:{fingerprint}");
+    // 展示给用户的指纹必须是 OpenSSH 标准格式，用户才能用
+    // `ssh-keygen -lf` / 服务器控制台核对。旧版本保存的是十六进制格式，
+    // 同时接受两种值，避免升级后所有已信任主机被误判为指纹变更。
+    let (legacy_fingerprint, fingerprint) = {
+        let hash = session
+            .host_key_hash(ssh2::HashType::Sha256)
+            .ok_or_else(|| "无法读取 SSH 主机指纹".to_string())?;
+        let hex = hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        (
+            format!("SHA256:{hex}"),
+            format!("SHA256:{}", base64_encode_no_pad(hash)),
+        )
+    };
     match trusted_fingerprint {
-        Some(trusted) if trusted == fingerprint => {}
+        Some(trusted) if trusted == fingerprint || trusted == legacy_fingerprint => {}
         Some(_) => return Err(format!("HOST_KEY_CHANGED:{fingerprint}")),
         None => return Err(format!("HOST_KEY_CONFIRM:{fingerprint}")),
     }
