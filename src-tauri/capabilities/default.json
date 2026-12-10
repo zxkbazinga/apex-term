@@ -8,6 +8,7 @@
     "core:window:allow-set-background-color",
     "core:webview:allow-set-webview-background-color",
     "opener:default",
+    "updater:default",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"
   ]

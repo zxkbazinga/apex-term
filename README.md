@@ -61,9 +61,9 @@ npm run tauri dev
 
 ## 发布
 
-GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。每个指向 `main` 的 PR 都会构建 macOS、Windows x64 和 Linux x64 安装包用于验证，不会创建 Release。合并 PR 后，单独推送 `v*` tag 才会构建并创建 GitHub Release；产物包括 macOS DMG、Windows MSI/NSIS，以及 Linux AppImage/DEB/RPM。
+GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。PR 与合并操作不会触发任何构建；推送 `v*` tag 才会触发三平台正式构建并创建 GitHub Release，产物包括 macOS DMG、Windows MSI/NSIS、Linux AppImage/DEB/RPM，以及更新包与 `.sig`。
 
-首个版本基准为 `0.1.0`。PR 中无需手动更新版本文件：正式构建时会从 tag 设置应用版本。
+首个版本基准为 `0.1.0`。日常提交无需手动更新版本文件：正式构建时会从 tag 设置应用版本。
 
 PR 合并后，在本地更新 `main` 并运行发布命令。第一次不带参数会创建 `v0.1.0`；之后默认自动升 patch（如 `v0.1.0` → `v0.1.1`）：
 
@@ -73,7 +73,24 @@ git pull --ff-only origin main
 npm run release
 ```
 
-需要发布 minor 或 major 版本时，可运行 `npm run release -- minor` 或 `npm run release -- major`。发布命令只检查 `main` 与 GitHub `origin/main` 完全一致、工作区干净且 tag 尚不存在，然后创建并推送 tag；它不会修改或推送 `main`。推送 tag 后会触发三平台正式构建和 GitHub Release。确保 GitHub 仓库的 `main` 分支保护规则要求 PR，并将 PR 工作流的三个构建检查设为必需状态检查。
+需要发布 minor 或 major 版本时，可运行 `npm run release -- minor` 或 `npm run release -- major`。发布命令只检查 `main` 与 GitHub `origin/main` 完全一致、工作区干净且 tag 尚不存在，然后创建并推送 tag；它不会修改或推送 `main`。推送 tag 后会触发三平台正式构建和 GitHub Release。推送 `dev` 会运行单元测试与类型检查（`.github/workflows/ci.yml`）；PR 与合并不触发构建。
+
+## 自动更新
+
+桌面版通过 Tauri updater 插件读取 Release 中的 `latest.json` 更新清单，下载更新包后用内置公钥校验签名，验签通过才会安装。首次生成密钥对：
+
+```shell
+npm run tauri signer generate -- -w ~/.tauri/apex-term.key
+```
+
+公钥（`.key.pub` 文件内容）已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`；私钥与密码必须配置为 GitHub Actions 仓库 Secrets，切勿提交到仓库：
+
+| Secret | 值 |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | `~/.tauri/apex-term.key` 的完整文件内容 |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
+
+推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
 
 ## 安装
 
@@ -85,4 +102,4 @@ sudo xattr -dr com.apple.quarantine /Applications/ApexTerm.app
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 zxkbazinga
+[MIT](LICENSE) © 2026 zzbazinga

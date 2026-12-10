@@ -37,6 +37,18 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA4RTk4MEVCMDUxMzREREEKUldUYVRSTUY2NERwQ0hkbGIwSnRpQlY2cFBaTnJmS0FmMmNsREtabkFsT2dsMnEreU5Xdy9RRVQK",
+      "endpoints": [
+        "https://github.com/zxkbazinga/apex-term/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
