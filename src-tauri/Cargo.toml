@@ -8,7 +8,7 @@ version = "0.1.0"
 name = "apex-term"
 version.workspace=true
 description = "A Tauri App"
-authors = ["you"]
+authors = ["zzbazinga"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -29,9 +29,9 @@ serde_json = "1"
 portable-pty = "0.9"
 keyring = "4.2"
 tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-updater = "2"
 socket2 = { version = "0.6", features = ["all"] }
 ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "system-proxy"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

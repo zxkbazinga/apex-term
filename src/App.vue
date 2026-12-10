@@ -5,27 +5,31 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { check } from "@tauri-apps/plugin-updater";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { FitAddon } from "@xterm/addon-fit";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import packageJson from "../package.json";
 import {
-  ArrowRight, Check, ChevronDown, Download, File, Folder, FolderPlus, Plus,
-  RefreshCw, Server, Settings2, TerminalSquare, Trash2, Upload, X,
+  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, List, Plus,
+  RefreshCw, Server, Settings2, Star, TerminalSquare, Trash2, Upload, X,
 } from "lucide-vue-next";
 import "@xterm/xterm/css/xterm.css";
+import AppDialog from "./components/AppDialog.vue";
+import { createDialogs } from "./composables/useDialogs";
+import type { HostProfile } from "./lib/profiles";
+import { parseProfiles, serializeProfiles, recentProfiles, favoriteProfiles, mergeProfiles } from "./lib/profiles";
+import { TRUST_STORAGE_KEY, endpointKey as trustEndpointKey, parseTrustMap, getTrusted, withTrusted, withoutTrusted, serializeTrustMap } from "./lib/hostTrust";
 
 type AuthMethod = "password" | "privateKey";
-type HostProfile = { id: string; name: string; host: string; port: number; username: string; fingerprint?: string; authMethod?: AuthMethod };
 type SessionKind = "local" | "ssh";
 type ConnectionState = "connected" | "connecting" | "disconnected";
 type TerminalSession = { id: string; kind: SessionKind; profile: HostProfile };
 type ThemeName = "graphite" | "midnight" | "paper" | "homebrew" | "dracula" | "nord" | "solarized" | "monokai" | "macos-glass";
 type AppearanceMode = "light" | "dark" | "system";
-type UpdateStatus = "idle" | "checking" | "current" | "available" | "error";
-type ReleaseAsset = { name: string; url: string };
-type LatestRelease = { version: string; assets: ReleaseAsset[] };
-type UpdateDownloadProgress = { downloaded_bytes: number; total_bytes: number | null };
+type UpdateStatus = "idle" | "checking" | "current" | "available" | "error" | "installing" | "installed";
+type UpdateInfo = { version: string; notes: string; date: string | null };
 type SftpEntry = { name: string; path: string; isDir: boolean; size: number | null; modified: number | null };
 type TerminalRuntime = {
   terminal: Terminal;
@@ -42,9 +46,8 @@ type TerminalRuntime = {
   clipboardKeyHandler: (event: KeyboardEvent) => void;
 };
 const APP_VERSION = packageJson.version;
-const APP_AUTHOR = "Zzbazinga";
+const APP_AUTHOR = "zzbazinga";
 const SFTP_CHUNK_SIZE = 1024 * 1024;
-const LATEST_RELEASE_URL = "https://api.github.com/repos/zxkbazinga/apex-term/releases/latest";
 const DISMISSED_UPDATE_VERSION_KEY = "apex-dismissed-update-version";
 const HOST_KEY_CONFIRM_PATTERN = /HOST_KEY_CONFIRM:(SHA256:[A-Za-z0-9+/=]+)/;
 const HOST_KEY_CHANGED_PATTERN = /HOST_KEY_CHANGED:(SHA256:[A-Za-z0-9+/=]+)/;
@@ -125,11 +128,9 @@ const settingsOpen = ref(false);
 const sessionsOpen = ref(false);
 const aboutOpen = ref(false);
 const updateStatus = ref<UpdateStatus>("idle");
-const latestRelease = ref<LatestRelease | null>(null);
+const updateInfo = ref<UpdateInfo | null>(null);
 const updateError = ref("");
-const updateDownloadStatus = ref<"idle" | "downloading" | "complete">("idle");
-const updateDownloadProgress = ref(0);
-const downloadedUpdatePath = ref("");
+const updateProgress = ref<number | null>(null);
 const updateToastVisible = ref(false);
 type AuthInput = { authMethod: AuthMethod; password: string; privateKey: string; passphrase: string };
 const hostTrustRequest = ref<({ sessionId: string; profile: HostProfile; fingerprint: string; knownFingerprint?: string } & AuthInput) | null>(null);
@@ -156,7 +157,26 @@ const profileFingerprintEndpoint = ref<string | null>(null);
 const profileForm = reactive<{
   name: string; host: string; port: number; username: string;
   authMethod: AuthMethod; password: string; privateKey: string; passphrase: string;
-}>({ name: "", host: "", port: 22, username: "", authMethod: "password", password: "", privateKey: "", passphrase: "" });
+  group: string; favorite: boolean;
+}>({ name: "", host: "", port: 22, username: "", authMethod: "password", password: "", privateKey: "", passphrase: "", group: "", favorite: false });
+
+const dialogs = createDialogs();
+const dialogState = dialogs.state;
+const dialogVisible = dialogs.visible;
+const autoReconnect = ref(storageGet("apex-auto-reconnect") !== "0");
+const scrollbackLines = ref(clampStoredNumber(storageGet("apex-scrollback"), 5000, 500, 50000));
+const disconnectReasons = reactive<Record<string, string>>({});
+const reconnectAttempts = new Map<string, number>();
+const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const settingsTab = ref<"appearance" | "terminal" | "session">("appearance");
+const tabListOpen = ref(false);
+const advancedOpen = ref(false);
+const importInput = ref<HTMLInputElement | null>(null);
+const sftpSort = ref<"name" | "size" | "modified">("name");
+const sftpSortAsc = ref(true);
+const sftpCancelled = ref(false);
+const sftpRate = ref("");
+const sftpDragOver = ref(false);
 
 const credentialCache = new Map<string, AuthInput>();
 const sshCredentials = new Map<string, AuthInput>();
@@ -310,152 +330,111 @@ const filteredProfiles = computed(() => {
 });
 const activeState = computed(() => activeSession.value ? sessionStates[activeSession.value.id] : undefined);
 
-function isHostProfile(value: unknown): value is HostProfile {
-  if (!isRecord(value)) return false;
-  const port = Number(value.port);
-  return typeof value.id === "string" && typeof value.name === "string"
-    && typeof value.host === "string" && typeof value.username === "string"
-    && Number.isFinite(port) && port >= 0 && port <= 65535
-    && (value.fingerprint === undefined || typeof value.fingerprint === "string")
-    && (value.authMethod === undefined || value.authMethod === "password" || value.authMethod === "privateKey");
-}
 function loadProfiles() {
-  const raw = storageGet("apex-hosts");
-  if (!raw) { profiles.value = []; return; }
-  try {
-    // 损坏或被篡改的本地数据不应让界面崩溃：只保留字段完整的主机资料。
-    const parsed: unknown = JSON.parse(raw);
-    profiles.value = Array.isArray(parsed) ? parsed.filter(isHostProfile) : [];
-  } catch {
-    profiles.value = [];
+  // 损坏或被篡改的本地数据不应让界面崩溃：只保留字段完整的主机资料。
+  profiles.value = parseProfiles(storageGet("apex-hosts"));
+  // 旧版本把指纹存在 profile.fingerprint 里，迁移到按 host:port 索引的独立信任表。
+  let trust = readTrustMap();
+  let changed = false;
+  for (const profile of profiles.value) {
+    if (!profile.fingerprint) continue;
+    if (trust[trustEndpointKey(profile.host, profile.port)]) continue;
+    trust = withTrusted(trust, profile.host, profile.port, profile.fingerprint);
+    changed = true;
   }
+  if (changed) storageSet(TRUST_STORAGE_KEY, serializeTrustMap(trust));
 }
+const recentHosts = computed(() => recentProfiles(profiles.value, 5));
+const favoriteHosts = computed(() => favoriteProfiles(profiles.value));
+const showWindowMenu = computed(() => (isMacOS || isWindowsOS) && runtimeAvailable.value);
+const showSessionStrip = computed(() => sessions.value.length > 0 || showWindowMenu.value);
 function setTheme(value: ThemeName) { theme.value = value; storageSet("apex-theme", value); }
 function setAppearanceMode(value: AppearanceMode) { appearanceMode.value = value; storageSet("apex-appearance", value); }
 function setFont(value: string) { fontFamily.value = value; storageSet("apex-font", value); }
 function setFontSize(value: number) { fontSize.value = clampStoredNumber(String(value), 14, 8, 32); storageSet("apex-font-size", String(fontSize.value)); }
-function parseVersion(value: string): [number, number, number] | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(value.trim());
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-function compareVersions(left: string, right: string): number | null {
-  const leftParts = parseVersion(left);
-  const rightParts = parseVersion(right);
-  if (!leftParts || !rightParts) return null;
-  for (let index = 0; index < leftParts.length; index += 1) {
-    if (leftParts[index] !== rightParts[index]) return leftParts[index] - rightParts[index];
-  }
-  return 0;
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+function describeUpdateError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/signature|verify|invalid signature/i.test(message)) return "更新包签名校验失败，已拒绝安装。";
+  if (/404|not found|failed to fetch|network/i.test(message)) return "暂时无法获取更新清单，请稍后重试。";
+  return message.replace(/^Error:\s*/, "");
 }
 async function checkForUpdates() {
+  if (!runtimeAvailable.value) {
+    updateStatus.value = "error";
+    updateError.value = "请在 ApexTerm 桌面版中检查更新。";
+    return;
+  }
+  if (updateStatus.value === "checking" || updateStatus.value === "installing") return;
   updateStatus.value = "checking";
-  latestRelease.value = null;
+  updateInfo.value = null;
   updateError.value = "";
-  updateDownloadStatus.value = "idle";
-  updateDownloadProgress.value = 0;
-  downloadedUpdatePath.value = "";
+  updateProgress.value = null;
+  let update: Update | null = null;
   try {
-    const response = await fetch(LATEST_RELEASE_URL, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-      cache: "no-store",
-    });
-    if (response.status === 403 || response.status === 429) {
-      throw new Error("GitHub API 请求暂时受限，请稍后重试。");
+    update = await check();
+    if (!update) {
+      updateStatus.value = "current";
+      return;
     }
-    if (response.status === 404) {
-      throw new Error("GitHub 上还没有可检查的正式版本。");
-    }
-    if (!response.ok) throw new Error(`GitHub API 返回 HTTP ${response.status}。`);
-
-    const payload: unknown = await response.json();
-    if (!isRecord(payload) || typeof payload.tag_name !== "string" || !Array.isArray(payload.assets)) {
-      throw new Error("GitHub 返回的版本信息格式无效。");
-    }
-    const releaseVersion = parseVersion(payload.tag_name);
-    if (!releaseVersion) throw new Error(`无法识别版本号：${payload.tag_name}`);
-    const assets = payload.assets.map((asset): ReleaseAsset => {
-      if (!isRecord(asset) || typeof asset.name !== "string" || typeof asset.browser_download_url !== "string") {
-        throw new Error("GitHub 返回的安装包信息格式无效。");
-      }
-      const assetUrl = new URL(asset.browser_download_url);
-      if (assetUrl.origin !== "https://github.com" || !assetUrl.pathname.startsWith("/zxkbazinga/apex-term/releases/download/")) {
-        throw new Error("GitHub 返回的安装包地址无效。");
-      }
-      return { name: asset.name, url: assetUrl.toString() };
-    });
-    latestRelease.value = { version: payload.tag_name, assets };
-    const comparison = compareVersions(payload.tag_name, APP_VERSION);
-    if (comparison === null) throw new Error(`无法比较当前版本号：${APP_VERSION}`);
-    updateStatus.value = comparison > 0 ? "available" : "current";
+    updateInfo.value = {
+      version: update.version,
+      notes: update.body ?? "",
+      date: update.date ?? null,
+    };
+    updateStatus.value = "available";
   } catch (error) {
     updateStatus.value = "error";
-    updateError.value = `检查更新失败：${error instanceof Error ? error.message : String(error)}`;
-    console.error(updateError.value, error);
-  }
-}
-function getPlatformReleaseAsset(release: LatestRelease) {
-  const assets = release.assets;
-  if (isMacOS) return assets.find((asset) => asset.name.toLowerCase().endsWith(".dmg"));
-  if (isWindowsOS) {
-    return assets.find((asset) => asset.name.toLowerCase().endsWith(".msi"))
-      || assets.find((asset) => asset.name.toLowerCase().endsWith(".exe"));
-  }
-  return assets.find((asset) => asset.name.toLowerCase().endsWith(".appimage"))
-    || assets.find((asset) => /\.(deb|rpm)$/i.test(asset.name));
-}
-async function downloadLatestRelease() {
-  const release = latestRelease.value;
-  if (!release || updateDownloadStatus.value === "downloading") return;
-  if (!runtimeAvailable.value) {
-    updateError.value = "应用内下载需要在 ApexTerm 桌面版中运行。";
-    return;
-  }
-  const asset = getPlatformReleaseAsset(release);
-  if (!asset) {
-    updateError.value = "没有找到适用于当前系统的安装包。";
-    return;
-  }
-  updateError.value = "";
-  updateDownloadStatus.value = "downloading";
-  updateDownloadProgress.value = 0;
-  downloadedUpdatePath.value = "";
-  let unlisten: (() => void) | undefined;
-  try {
-    unlisten = await listen<UpdateDownloadProgress>("update-download-progress", ({ payload }) => {
-      if (payload.total_bytes && payload.total_bytes > 0) {
-        updateDownloadProgress.value = Math.min(100, Math.floor(payload.downloaded_bytes / payload.total_bytes * 100));
-      }
-    });
-    downloadedUpdatePath.value = await invoke<string>("download_update", {
-      url: asset.url,
-      fileName: asset.name,
-    });
-    updateDownloadProgress.value = 100;
-    updateDownloadStatus.value = "complete";
-  } catch (error) {
-    updateDownloadStatus.value = "idle";
-    updateError.value = `下载更新失败：${error instanceof Error ? error.message : String(error)}`;
+    updateError.value = `检查更新失败：${describeUpdateError(error)}`;
     console.error(updateError.value, error);
   } finally {
-    unlisten?.();
+    if (update) await update.close().catch(() => undefined);
+  }
+}
+async function installUpdate() {
+  if (!runtimeAvailable.value || updateStatus.value === "installing") return;
+  updateStatus.value = "installing";
+  updateError.value = "";
+  updateProgress.value = null;
+  let update: Update | null = null;
+  try {
+    update = await check();
+    if (!update) {
+      updateStatus.value = "current";
+      updateInfo.value = null;
+      return;
+    }
+    let downloaded = 0;
+    let total = 0;
+    await update.downloadAndInstall((event) => {
+      if (event.event === "Started") {
+        total = event.data.contentLength ?? 0;
+      } else if (event.event === "Progress") {
+        downloaded += event.data.chunkLength;
+        updateProgress.value = total > 0 ? Math.min(99, Math.floor(downloaded / total * 100)) : null;
+      } else if (event.event === "Finished") {
+        updateProgress.value = 100;
+      }
+    });
+    updateProgress.value = 100;
+    updateStatus.value = "installed";
+    updateToastVisible.value = false;
+  } catch (error) {
+    updateStatus.value = "available";
+    updateError.value = `更新失败：${describeUpdateError(error)}`;
+    console.error(updateError.value, error);
+  } finally {
+    if (update) await update.close().catch(() => undefined);
   }
 }
 async function checkForUpdatesAutomatically() {
   await checkForUpdates();
-  const release = latestRelease.value;
-  if (updateStatus.value !== "available" || !release) return;
-  updateToastVisible.value = storageGet(DISMISSED_UPDATE_VERSION_KEY) !== release.version;
+  const info = updateInfo.value;
+  if (updateStatus.value !== "available" || !info) return;
+  updateToastVisible.value = storageGet(DISMISSED_UPDATE_VERSION_KEY) !== info.version;
 }
 function dismissUpdateToast() {
-  const release = latestRelease.value;
-  if (release) storageSet(DISMISSED_UPDATE_VERSION_KEY, release.version);
+  const info = updateInfo.value;
+  if (info) storageSet(DISMISSED_UPDATE_VERSION_KEY, info.version);
   updateToastVisible.value = false;
 }
 function openUpdateDetails() {
@@ -503,7 +482,57 @@ function clearWallpaper() {
   wallpaperError.value = "";
 }
 function persistProfiles(): boolean {
-  return storageSet("apex-hosts", JSON.stringify(profiles.value));
+  return storageSet("apex-hosts", serializeProfiles(profiles.value));
+}
+function readTrustMap() { return parseTrustMap(storageGet(TRUST_STORAGE_KEY)); }
+function trustedFingerprintFor(host: string, port: number): string | null {
+  return getTrusted(readTrustMap(), host, port);
+}
+function trustFingerprint(host: string, port: number, fingerprint: string): boolean {
+  return storageSet(TRUST_STORAGE_KEY, serializeTrustMap(withTrusted(readTrustMap(), host, port, fingerprint)));
+}
+function revokeFingerprint(host: string, port: number) {
+  storageSet(TRUST_STORAGE_KEY, serializeTrustMap(withoutTrusted(readTrustMap(), host, port)));
+}
+function touchProfile(profile: HostProfile) {
+  const target = profiles.value.find((item) => item.id === profile.id);
+  if (!target) return;
+  target.lastUsedAt = Date.now();
+  void persistProfiles();
+}
+function setAutoReconnect(value: boolean) {
+  autoReconnect.value = value;
+  storageSet("apex-auto-reconnect", value ? "1" : "0");
+  if (!value) for (const [id, timer] of reconnectTimers) { clearTimeout(timer); reconnectTimers.delete(id); }
+}
+function setScrollback(value: number) {
+  scrollbackLines.value = clampStoredNumber(String(value), 5000, 500, 50000);
+  storageSet("apex-scrollback", String(scrollbackLines.value));
+}
+function exportProfiles() {
+  const blob = new Blob([serializeProfiles(profiles.value)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "apex-term-hosts.json";
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function importProfiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    const incoming = parseProfiles(await file.text());
+    if (!incoming.length) { void dialogs.alert("文件中没有有效的主机资料。", "导入失败"); return; }
+    const before = profiles.value.length;
+    profiles.value = mergeProfiles(profiles.value, incoming);
+    if (!persistProfiles()) { void dialogs.alert("主机资料写入失败，导入未保存。", "导入失败"); return; }
+    void dialogs.alert(`已导入 ${profiles.value.length - before} 条新主机资料。`, "导入完成");
+  } catch (error) {
+    void dialogs.alert(`读取文件失败：${String(error)}`, "导入失败");
+  }
 }
 function profileEndpoint(host: string, port: number | string) {
   return `${host.trim().toLowerCase()}:${Number(port)}`;
@@ -574,7 +603,7 @@ function closeConnectionModal() {
 function openNewProfile() {
   sessionsOpen.value = false;
   editingProfileId.value = null;
-  Object.assign(profileForm, { name: "", host: "", port: 22, username: "", authMethod: "password", password: "", privateKey: "", passphrase: "" });
+  Object.assign(profileForm, { name: "", host: "", port: 22, username: "", authMethod: "password", password: "", privateKey: "", passphrase: "", group: "", favorite: false });
   formError.value = "";
   testError.value = "";
   testStatus.value = "";
@@ -589,12 +618,13 @@ function openProfile(profile: HostProfile) {
   Object.assign(profileForm, {
     name: profile.name, host: profile.host, port: profile.port, username: profile.username,
     authMethod: profile.authMethod || "password", password: "", privateKey: "", passphrase: "",
+    group: profile.group || "", favorite: profile.favorite === true,
   });
   formError.value = "";
   testError.value = "";
   testStatus.value = "";
   testFingerprintToTrust.value = "";
-  profileFormFingerprint.value = profile.fingerprint;
+  profileFormFingerprint.value = trustedFingerprintFor(profile.host, profile.port) || profile.fingerprint;
   profileFingerprintEndpoint.value = profileEndpoint(profile.host, profile.port);
   isModalOpen.value = true;
 }
@@ -629,6 +659,11 @@ async function confirmDeleteProfile() {
     profileDeleteLoading.value = false;
     return;
   }
+  // 同一 host:port 没有其他主机资料时，一并撤销该端点的指纹信任。
+  const endpoint = trustEndpointKey(profile.host, profile.port);
+  if (!profiles.value.some((item) => trustEndpointKey(item.host, item.port) === endpoint)) {
+    revokeFingerprint(profile.host, profile.port);
+  }
   profileToDelete.value = null;
   profileDeleteLoading.value = false;
 }
@@ -648,7 +683,7 @@ async function connectSavedProfile(profile: HostProfile) {
     }
     await connectProfile(profile, credential);
   } catch (error) {
-    window.alert(`读取保存的 SSH 凭据失败：${String(error)}`);
+    void dialogs.alert(`读取保存的 SSH 凭据失败：${String(error)}`, "凭据读取失败");
   }
 }
 
@@ -770,10 +805,42 @@ function markSessionDisconnected(sessionId: string, reason?: string) {
   sessionStates[sessionId] = "disconnected";
   syncConnectionState(session.profile.id);
   if (reason) console.warn(`会话 ${session.profile.name || session.profile.host} 已断开：${reason}`);
+  disconnectReasons[sessionId] = reason || "连接已断开";
   const shortcut = isMacOS ? "Command+R" : "Ctrl+R";
   terminalRuntimes.get(sessionId)?.terminal.writeln(
     `\r\n${reason ? `\x1b[90m断开原因：${reason}\x1b[0m\r\n` : ""}\x1b[31m连接已断开。按 ${shortcut} 重新连接。\x1b[0m\r\n`,
   );
+  scheduleAutoReconnect(sessionId);
+}
+function clearReconnectTimer(sessionId: string) {
+  const timer = reconnectTimers.get(sessionId);
+  if (timer) clearTimeout(timer);
+  reconnectTimers.delete(sessionId);
+}
+function scheduleAutoReconnect(sessionId: string) {
+  clearReconnectTimer(sessionId);
+  const session = sessions.value.find((item) => item.id === sessionId);
+  if (!session || session.kind !== "ssh" || !autoReconnect.value || !runtimeAvailable.value) return;
+  const attempt = (reconnectAttempts.get(sessionId) || 0) + 1;
+  if (attempt > 3) return;
+  reconnectAttempts.set(sessionId, attempt);
+  const delay = Math.min(8000, 1000 * 2 ** (attempt - 1));
+  disconnectReasons[sessionId] = `${reasonOf(sessionId)}（${delay / 1000}s 后第 ${attempt} 次自动重连）`;
+  reconnectTimers.set(sessionId, setTimeout(() => {
+    reconnectTimers.delete(sessionId);
+    if (activeSessionId.value === sessionId && sessionStates[sessionId] === "disconnected") void reconnectActiveSession();
+  }, delay));
+}
+function reasonOf(sessionId: string) {
+  return (disconnectReasons[sessionId] || "连接已断开").split("（")[0];
+}
+function retryActiveSession() {
+  const id = activeSessionId.value;
+  if (!id) return;
+  clearReconnectTimer(id);
+  reconnectAttempts.delete(id);
+  disconnectReasons[id] = "";
+  void reconnectActiveSession();
 }
 
 function startLocalSession() {
@@ -808,7 +875,7 @@ async function establishSshSession(sessionId: string, profile: HostProfile, cred
   });
 
   try {
-    await connect(profile.fingerprint || null);
+    await connect(trustedFingerprintFor(profile.host, profile.port) || profile.fingerprint || null);
   } catch (error) {
     // Tauri 的 invoke 错误可能带有前缀/后缀，统一用正则提取，
     // 指纹采用 OpenSSH base64 格式（含 + / 字符），不能只用 [a-f0-9] 匹配。
@@ -828,7 +895,7 @@ async function establishSshSession(sessionId: string, profile: HostProfile, cred
           profile,
           ...credential,
           fingerprint: changed,
-          knownFingerprint: profile.fingerprint,
+          knownFingerprint: trustedFingerprintFor(profile.host, profile.port) || profile.fingerprint,
         };
         resolveHostTrust = resolve;
         rejectHostTrust = reject;
@@ -858,11 +925,10 @@ async function trustHostFingerprint() {
       cols: runtime?.terminal.cols || 80,
       rows: runtime?.terminal.rows || 24,
     });
-    // 同步会话对象与已保存列表，避免两者不是同一引用时指纹丢失。
-    const saved = profiles.value.find((item) => item.id === request.profile.id);
-    if (saved) saved.fingerprint = request.fingerprint;
-    request.profile.fingerprint = request.fingerprint;
-    if (!persistProfiles()) console.warn("主机指纹已信任，但写入本地存储失败，下次启动可能需要重新确认。");
+    // 指纹按 host:port 存入独立信任表，不再写回可编辑的主机资料。
+    if (!trustFingerprint(request.profile.host, request.profile.port, request.fingerprint)) {
+      console.warn("主机指纹已信任，但写入信任表失败，下次启动可能需要重新确认。");
+    }
     hostTrustRequest.value = null;
     resolveHostTrust?.();
   } catch (error) {
@@ -972,7 +1038,7 @@ function createTerminal(session: TerminalSession, element: HTMLElement) {
     fontFamily: `"${fontFamily.value}", Menlo, "SFMono-Regular", Consolas, monospace`,
     fontSize: fontSize.value,
     lineHeight: 1.38,
-    scrollback: 5000,
+    scrollback: scrollbackLines.value,
     theme: getTerminalPalette(theme.value),
   });
   const fitAddon = new FitAddon();
@@ -1107,6 +1173,7 @@ async function connectProfile(profile: HostProfile, credential: AuthInput) {
     formError.value = "SSH 连接需要在 Tauri 桌面应用中运行。";
     return;
   }
+  touchProfile(profile);
   const sessionId = `ssh-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   pendingCredentials.set(sessionId, credential);
   sshCredentials.set(sessionId, credential);
@@ -1168,7 +1235,8 @@ async function reconnectActiveSession() {
 
   const cols = runtime?.terminal.cols || 80;
   const rows = runtime?.terminal.rows || 24;
-  if (runtime) runtime.terminal.clear();
+  // 重连保留 scrollback，不清空现场，只写一行分隔提示。
+  if (runtime) runtime.terminal.writeln("\r\n\x1b[90m正在重新连接…\x1b[0m");
   try {
     if (session.kind === "local") {
       await invoke("local_start", { sessionId, cols, rows });
@@ -1183,6 +1251,8 @@ async function reconnectActiveSession() {
     }
     sessionStates[sessionId] = "connected";
     connectionStates[session.profile.id] = "connected";
+    reconnectAttempts.delete(sessionId);
+    disconnectReasons[sessionId] = "";
     if (runtime) {
       runtime.lastPtySize = { cols, rows };
       scheduleTerminalResize(session, runtime, 180);
@@ -1193,6 +1263,7 @@ async function reconnectActiveSession() {
       sessionStates[sessionId] = "disconnected";
       syncConnectionState(session.profile.id);
       runtime?.terminal.writeln(`\r\n\x1b[31m重新连接失败：${String(error)}\x1b[0m\r\n`);
+      scheduleAutoReconnect(sessionId);
     }
   }
 }
@@ -1253,7 +1324,7 @@ async function openSftp() {
   windowMenuOpen.value = false;
   const session = activeSession.value;
   if (!session || session.kind !== "ssh" || activeState.value !== "connected") {
-    window.alert("请先连接 SSH 主机，再使用 SFTP。");
+    void dialogs.alert("请先连接 SSH 主机，再使用 SFTP。", "无法打开 SFTP");
     return;
   }
   // 绑定打开面板时的会话，之后的每个文件操作都只发往这台主机。
@@ -1261,6 +1332,7 @@ async function openSftp() {
   sftpPath.value = ".";
   sftpEntries.value = [];
   sftpError.value = "";
+  sftpCancelled.value = false;
   sftpOpen.value = true;
   await refreshSftp(sftpPath.value);
 }
@@ -1279,52 +1351,83 @@ function formatBytes(size: number | null) {
 }
 async function uploadSftpFile(event: Event) {
   const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
+  const files = Array.from(input.files || []);
   input.value = "";
-  if (!file) return;
+  for (const file of files) await uploadOneFile(file);
+}
+async function handleSftpDrop(event: DragEvent) {
+  sftpDragOver.value = false;
+  const files = Array.from(event.dataTransfer?.files || []);
+  for (const file of files) await uploadOneFile(file);
+}
+async function uploadOneFile(file: File) {
   const sessionId = requireSftpSession();
   if (!sessionId) return;
   const existing = sftpEntries.value.find((entry) => entry.name === file.name);
-  const overwrite = existing ? window.confirm(`远程目录中已存在“${file.name}”，是否覆盖？`) : false;
+  const overwrite = existing
+    ? await dialogs.confirm(`远程目录中已存在“${file.name}”，是否覆盖？`, { title: "覆盖文件", danger: true, confirmLabel: "覆盖" })
+    : false;
   if (existing && !overwrite) return;
   sftpLoading.value = true;
+  sftpCancelled.value = false;
   sftpError.value = "";
+  sftpRate.value = "";
   const path = remoteChildPath(file.name);
+  const startedAt = Date.now();
   try {
     let offset = 0;
     let create = true;
     while (offset < file.size || create) {
+      if (sftpCancelled.value) throw new Error("传输已取消");
       const end = Math.min(offset + SFTP_CHUNK_SIZE, file.size);
       const bytes = Array.from(new Uint8Array(await file.slice(offset, end).arrayBuffer()));
-      await invoke("sftp_upload_chunk", {
-        sessionId,
-        path,
-        offset,
-        data: bytes,
-        overwrite,
-        create,
-      });
+      await invoke("sftp_upload_chunk", { sessionId, path, offset, data: bytes, overwrite, create });
       offset = end;
       create = false;
+      const seconds = Math.max((Date.now() - startedAt) / 1000, 0.001);
+      sftpRate.value = `${formatBytes(Math.round(offset / seconds))}/s`;
       sftpTransfer.value = `上传中 ${Math.floor((offset / Math.max(file.size, 1)) * 100)}%`;
     }
     await refreshSftp();
   } catch (error) {
-    sftpError.value = formatSftpError(error);
+    sftpError.value = sftpCancelled.value ? "传输已取消。" : formatSftpError(error);
   } finally {
     sftpLoading.value = false;
     sftpTransfer.value = "";
+    sftpRate.value = "";
   }
 }
+function formatModified(timestamp: number | null) {
+  if (!timestamp) return "—";
+  const date = new Date(timestamp * 1000);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+}
+function toggleSftpSort(key: "name" | "size" | "modified") {
+  if (sftpSort.value === key) sftpSortAsc.value = !sftpSortAsc.value;
+  else { sftpSort.value = key; sftpSortAsc.value = true; }
+}
+const sortedSftpEntries = computed(() => {
+  const direction = sftpSortAsc.value ? 1 : -1;
+  return [...sftpEntries.value].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    let diff = 0;
+    if (sftpSort.value === "name") diff = a.name.localeCompare(b.name);
+    else if (sftpSort.value === "size") diff = (a.size || 0) - (b.size || 0);
+    else diff = (a.modified || 0) - (b.modified || 0);
+    return diff * direction;
+  });
+});
 async function downloadSftpFile(entry: SftpEntry) {
   const sessionId = requireSftpSession();
   if (!sessionId) return;
   sftpError.value = "";
   sftpLoading.value = true;
+  sftpCancelled.value = false;
   try {
     const chunks: BlobPart[] = [];
     let offset = 0;
     while (true) {
+      if (sftpCancelled.value) throw new Error("传输已取消");
       const bytes = await invoke<number[]>("sftp_download_chunk", {
         sessionId,
         path: entry.path,
@@ -1358,7 +1461,7 @@ async function downloadSftpFile(entry: SftpEntry) {
   }
 }
 async function createSftpDirectory() {
-  const name = window.prompt("新目录名称");
+  const name = await dialogs.prompt("输入新目录名称", { title: "新建目录", placeholder: "目录名称", confirmLabel: "创建" });
   if (!name?.trim()) return;
   const sessionId = requireSftpSession();
   if (!sessionId) return;
@@ -1373,7 +1476,7 @@ async function createSftpDirectory() {
   }
 }
 async function deleteSftpEntry(entry: SftpEntry) {
-  if (!window.confirm(`确定删除“${entry.name}”吗？`)) return;
+  if (!await dialogs.confirm(`确定删除“${entry.name}”吗？`, { title: "删除远程文件", danger: true, confirmLabel: "删除" })) return;
   const sessionId = requireSftpSession();
   if (!sessionId) return;
   try {
@@ -1424,8 +1527,10 @@ async function saveAndConnect() {
   const profile: HostProfile = {
     id: editingProfileId.value || `host-${Date.now()}`,
     name: profileForm.name.trim(), host: profileForm.host.trim(), port: Number(profileForm.port), username: profileForm.username.trim(),
-    fingerprint: currentProfileFingerprint(),
     authMethod: credential.authMethod,
+    group: profileForm.group.trim(),
+    favorite: profileForm.favorite,
+    lastUsedAt: Date.now(),
   };
   try {
     await storeCredential(profile, credential);
@@ -1457,6 +1562,9 @@ async function closeSession(sessionId = activeSessionId.value) {
   const pendingWrites = runtime?.writeQueue;
   sessionStates[sessionId] = "disconnected";
   syncConnectionState(session.profile.id);
+  clearReconnectTimer(sessionId);
+  reconnectAttempts.delete(sessionId);
+  delete disconnectReasons[sessionId];
   if (hostTrustRequest.value?.sessionId === sessionId) cancelHostTrust();
   pendingCredentials.delete(sessionId);
   sshCredentials.delete(sessionId);
@@ -1471,6 +1579,9 @@ async function closeSession(sessionId = activeSessionId.value) {
 }
 
 watch([appearanceMode, systemIsDark], () => { void syncNativeBackground(); });
+watch(scrollbackLines, (value) => {
+  for (const runtime of terminalRuntimes.values()) runtime.terminal.options.scrollback = value;
+});
 watch([theme, fontFamily, fontSize, wallpaper, wallpaperTransparency], async ([nextTheme, nextFont, nextSize], [, previousFont, previousSize]) => {
   const fontChanged = nextFont !== previousFont || nextSize !== previousSize;
   for (const runtime of terminalRuntimes.values()) {
@@ -1537,7 +1648,13 @@ onUnmounted(() => {
     <div class="native-menu-panels">
         <div v-if="settingsOpen" class="modal-backdrop menu-backdrop" @click.self="closeMenuPanels">
           <section class="settings-popover menu-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title" @click.stop>
-            <div id="settings-title" class="settings-title">外观</div>
+            <div id="settings-title" class="settings-title">设置</div>
+            <div class="settings-tabs">
+              <button type="button" :class="{ active: settingsTab === 'appearance' }" @click="settingsTab = 'appearance'">外观</button>
+              <button type="button" :class="{ active: settingsTab === 'terminal' }" @click="settingsTab = 'terminal'">终端</button>
+              <button type="button" :class="{ active: settingsTab === 'session' }" @click="settingsTab = 'session'">会话</button>
+            </div>
+            <template v-if="settingsTab === 'appearance'">
             <label class="settings-select">应用外观
               <select :value="appearanceMode" @change="setAppearanceMode(($event.target as HTMLSelectElement).value as AppearanceMode)">
                 <option v-for="item in appearanceOptions" :key="item.id" :value="item.id">{{ item.label }}</option>
@@ -1571,6 +1688,24 @@ onUnmounted(() => {
               </label>
               <span v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</span>
               <span class="wallpaper-hint">支持 PNG、JPEG、WebP、GIF，最大 2 MB</span>
+            </div>
+            </template>
+            <div v-else-if="settingsTab === 'terminal'" class="settings-section">
+              <label class="settings-select">回滚行数
+                <select :value="scrollbackLines" @change="setScrollback(Number(($event.target as HTMLSelectElement).value))">
+                  <option :value="1000">1000 行</option><option :value="5000">5000 行</option><option :value="10000">10000 行</option><option :value="30000">30000 行</option>
+                </select>
+              </label>
+              <label class="settings-check"><input type="checkbox" :checked="autoReconnect" @change="setAutoReconnect(($event.target as HTMLInputElement).checked)" /> 断线自动重连（最多 3 次，指数退避）</label>
+              <p class="settings-hint">重连不会清空终端回滚内容。关闭自动重连后仍可用 ⌘/Ctrl+R 手动重连。</p>
+            </div>
+            <div v-else class="settings-section">
+              <p class="settings-hint">主机资料保存在本机；密码与私钥存入系统凭据管理器，不随导出文件一起导出。</p>
+              <div class="settings-actions">
+                <button class="secondary-button" type="button" @click="exportProfiles">导出资料</button>
+                <button class="secondary-button" type="button" @click="importInput?.click()">导入资料</button>
+                <input ref="importInput" class="hidden-file-input" type="file" accept="application/json,.json" @change="importProfiles" />
+              </div>
             </div>
           </section>
         </div>
@@ -1607,7 +1742,7 @@ onUnmounted(() => {
 
     <div class="app-body">
       <section class="main-panel">
-        <div v-if="(isMacOS || isWindowsOS) && runtimeAvailable" class="session-strip app-titlebar">
+        <div v-if="showSessionStrip" class="session-strip" :class="{ 'app-titlebar': showWindowMenu }">
           <div class="session-tabs">
             <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
               <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
@@ -1615,34 +1750,39 @@ onUnmounted(() => {
               <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
               <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
             </div>
-            <button class="new-tab-button" type="button" title="打开会话列表" aria-label="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
           </div>
-          <div class="window-menu-wrap">
-            <button class="window-menu-button" type="button" aria-label="打开应用菜单" :aria-expanded="windowMenuOpen" @click.stop="toggleWindowMenu">
-              <ChevronDown :size="14" />
-            </button>
-            <div v-if="windowMenuOpen" class="window-menu-dropdown" @click.stop>
-              <button type="button" @click="handleMenuAction('open-settings')"><Settings2 :size="14" />外观</button>
-              <button type="button" @click="handleMenuAction('manage-sessions')"><Server :size="14" />会话列表</button>
-              <button type="button" @click="handleMenuAction('open-local-terminal')"><TerminalSquare :size="14" />本机终端</button>
-              <button type="button" @click="handleMenuAction('add-session')"><Plus :size="14" />添加 SSH 主机</button>
-              <button type="button" @click="handleMenuAction('open-sftp')"><Folder :size="14" />SFTP 文件</button>
-              <button type="button" @click="handleMenuAction('open-about')"><TerminalSquare :size="14" />关于 Apex Term</button>
-              <div class="window-menu-divider"></div>
-              <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
+          <div class="session-strip-actions">
+            <button class="new-tab-button" type="button" title="打开会话列表" aria-label="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
+            <div v-if="showWindowMenu" class="window-menu-wrap">
+              <button class="window-menu-button" type="button" aria-label="打开应用菜单" :aria-expanded="windowMenuOpen" @click.stop="toggleWindowMenu">
+                <ChevronDown :size="14" />
+              </button>
+              <div v-if="windowMenuOpen" class="window-menu-dropdown" @click.stop>
+                <button type="button" @click="handleMenuAction('open-settings')"><Settings2 :size="14" />外观</button>
+                <button type="button" @click="handleMenuAction('manage-sessions')"><Server :size="14" />会话列表</button>
+                <button type="button" @click="handleMenuAction('open-local-terminal')"><TerminalSquare :size="14" />本机终端</button>
+                <button type="button" @click="handleMenuAction('add-session')"><Plus :size="14" />添加 SSH 主机</button>
+                <button type="button" @click="handleMenuAction('open-sftp')"><Folder :size="14" />SFTP 文件</button>
+                <button type="button" @click="handleMenuAction('open-about')"><TerminalSquare :size="14" />关于 Apex Term</button>
+                <div class="window-menu-divider"></div>
+                <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
+              </div>
+            </div>
+            <div v-if="sessions.length > 1" class="window-menu-wrap">
+              <button class="window-menu-button" type="button" aria-label="所有标签" :aria-expanded="tabListOpen" @click.stop="tabListOpen = !tabListOpen; windowMenuOpen = false"><List :size="14" /></button>
+              <div v-if="tabListOpen" class="window-menu-dropdown tab-list-dropdown" @click.stop>
+                <button v-for="session in sessions" :key="session.id" type="button" :class="{ 'tab-list-active': activeSessionId === session.id }" @click="activeSessionId = session.id; tabListOpen = false">
+                  <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
-        <div v-else-if="sessions.length > 0" class="session-strip">
-          <div class="session-tabs">
-            <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
-              <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
-              <TerminalSquare :size="15" />
-              <span class="tab-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
-              <button type="button" :title="session.kind === 'local' ? '关闭本机终端' : '关闭会话'" :aria-label="session.kind === 'local' ? '关闭本机终端' : `关闭 ${session.profile.name}`" @click.stop="closeSession(session.id)"><X :size="14" /></button>
-            </div>
-            <button class="new-tab-button" type="button" title="打开会话列表" aria-label="打开会话列表" @click.stop="openSessionsList"><Plus :size="15" /></button>
-          </div>
+        <div v-if="activeState === 'disconnected' && disconnectReasons[activeSessionId || '']" class="connection-notice" role="status">
+          <span class="status-dot disconnected"></span>
+          <span class="connection-notice-text">{{ disconnectReasons[activeSessionId || ''] }}</span>
+          <button class="secondary-button" type="button" @click="retryActiveSession">重新连接</button>
+          <button class="icon-button" type="button" aria-label="忽略提示" @click="disconnectReasons[activeSessionId || ''] = ''"><X :size="14" /></button>
         </div>
         <div
           v-for="session in sessions"
@@ -1667,6 +1807,20 @@ onUnmounted(() => {
             <p v-else class="runtime-message">请通过 Tauri 桌面应用启动，以使用终端和 SSH。</p>
             <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
             <div class="welcome-footnote"><span class="footnote-line"></span>{{ runtimeAvailable ? "SSH 密码安全保存" : "当前为浏览器预览" }}<span class="footnote-line"></span></div>
+            <div v-if="favoriteHosts.length || recentHosts.length" class="welcome-workbench">
+              <div v-if="favoriteHosts.length" class="welcome-host-group">
+                <span class="eyebrow">收藏</span>
+                <div class="welcome-host-list">
+                  <button v-for="host in favoriteHosts" :key="host.id" class="welcome-host" type="button" @click="connectSavedProfile(host)"><Star :size="13" /><span>{{ host.name }}</span></button>
+                </div>
+              </div>
+              <div v-if="recentHosts.length" class="welcome-host-group">
+                <span class="eyebrow">最近连接</span>
+                <div class="welcome-host-list">
+                  <button v-for="host in recentHosts" :key="host.id" class="welcome-host" type="button" @click="connectSavedProfile(host)"><Clock :size="13" /><span>{{ host.name }}</span><small>{{ host.username }}@{{ host.host }}</small></button>
+                </div>
+              </div>
+            </div>
           </div>
           <div class="welcome-corner"><span>01</span> / WORKSPACE</div>
         </div>
@@ -1701,6 +1855,13 @@ onUnmounted(() => {
             <span>主机指纹：<code>{{ testFingerprintToTrust }}</code></span>
             <button class="secondary-button" type="button" :disabled="testLoading" @click="testConnection(testFingerprintToTrust)">信任指纹并重试</button>
           </div>
+          <div class="advanced-options">
+            <button class="advanced-toggle" type="button" :aria-expanded="advancedOpen" @click="advancedOpen = !advancedOpen"><ChevronDown :size="14" :class="{ rotated: advancedOpen }" />高级选项</button>
+            <div v-if="advancedOpen" class="advanced-fields">
+              <label class="field-label">分组<input v-model="profileForm.group" placeholder="例如：生产环境" /></label>
+              <label class="settings-check"><input v-model="profileForm.favorite" type="checkbox" /> 加入收藏</label>
+            </div>
+          </div>
           <div class="credential-note"><Check :size="14" />凭据保存于系统凭据管理器，不写入主机资料。</div>
           <div class="modal-actions"><button class="secondary-button" type="button" :disabled="testLoading" @click="testConnection()">{{ testLoading ? "测试中…" : "测试连接" }}</button><button class="secondary-button" type="button" @click="closeConnectionModal()">取消</button><button class="primary-button modal-submit" type="submit"><TerminalSquare :size="16" /> 保存并连接</button></div>
         </form>
@@ -1729,30 +1890,30 @@ onUnmounted(() => {
         <p class="about-description">一款简洁的桌面终端与 SSH 会话管理工具。</p>
         <p class="about-author">作者：{{ APP_AUTHOR }}</p>
         <div class="about-update">
-          <button class="secondary-button" type="button" :disabled="updateStatus === 'checking' || updateDownloadStatus === 'downloading'" @click="checkForUpdates">
-            <RefreshCw :size="14" :class="{ spin: updateStatus === 'checking' || updateDownloadStatus === 'downloading' }" />
-            {{ updateStatus === "checking" ? "检查中…" : updateDownloadStatus === "downloading" ? "下载中…" : "检查更新" }}
+          <button class="secondary-button" type="button" :disabled="updateStatus === 'checking' || updateStatus === 'installing'" @click="checkForUpdates">
+            <RefreshCw :size="14" :class="{ spin: updateStatus === 'checking' || updateStatus === 'installing' }" />
+            {{ updateStatus === "checking" ? "检查中…" : updateStatus === "installing" ? "更新中…" : "检查更新" }}
           </button>
           <p v-if="updateStatus === 'current'" class="update-message" role="status">当前已是最新版本（{{ APP_VERSION }}）。</p>
-          <p v-if="updateStatus === 'available' && latestRelease" class="update-message" role="status">发现新版本 {{ latestRelease.version }}。</p>
-          <p v-if="updateDownloadStatus === 'downloading'" class="update-message" role="status">
-            正在下载更新包<span v-if="updateDownloadProgress > 0">：{{ updateDownloadProgress }}%</span>
+          <p v-if="updateInfo" class="update-message" role="status">
+            发现新版本 {{ updateInfo.version }}<span v-if="updateInfo.date"> · {{ updateInfo.date.slice(0, 10) }}</span>。
           </p>
-          <p v-if="updateDownloadStatus === 'complete'" class="update-message update-download-path" role="status">
-            更新包已下载到：{{ downloadedUpdatePath }}
+          <p v-if="updateInfo && updateInfo.notes" class="update-message update-notes" role="status">{{ updateInfo.notes }}</p>
+          <p v-if="updateStatus === 'installing'" class="update-message" role="status">
+            正在下载并安装更新<span v-if="updateProgress !== null">：{{ updateProgress }}%</span>
           </p>
+          <p v-if="updateStatus === 'installed'" class="update-message" role="status">更新已安装，重启应用后生效。</p>
           <p v-if="updateError" class="update-error" role="alert">{{ updateError }}</p>
           <button
             v-if="updateStatus === 'available' && runtimeAvailable"
             class="primary-button"
             type="button"
-            :disabled="updateDownloadStatus === 'downloading' || updateDownloadStatus === 'complete'"
-            @click="downloadLatestRelease"
+            @click="installUpdate"
           >
             <Download :size="14" />
-            {{ updateDownloadStatus === "complete" ? "已下载" : updateDownloadStatus === "downloading" ? "下载中…" : "下载更新包" }}
+            下载并安装
           </button>
-          <p v-if="updateStatus === 'available' && !runtimeAvailable" class="update-message">请在 ApexTerm 桌面版中下载更新包。</p>
+          <p v-if="updateStatus === 'available' && !runtimeAvailable" class="update-message">请在 ApexTerm 桌面版中安装更新。</p>
         </div>
         <div class="about-credits">Built with Tauri · Vue · Rust</div>
         <button class="secondary-button about-close" type="button" @click="aboutOpen = false">关闭</button>
@@ -1771,14 +1932,14 @@ onUnmounted(() => {
         </div>
       </section>
     </div>
-    <section v-if="updateToastVisible && latestRelease" class="update-toast" role="status" aria-live="polite" aria-label="发现软件更新">
+    <section v-if="updateToastVisible && updateInfo" class="update-toast" role="status" aria-live="polite" aria-label="发现软件更新">
       <div class="update-toast-icon"><Download :size="17" /></div>
       <div class="update-toast-copy">
         <strong>Apex Term 有新版本</strong>
-        <span>{{ latestRelease.version }} 已发布。</span>
+        <span>{{ updateInfo.version }} 已发布，可自动下载安装。</span>
         <button class="update-toast-action" type="button" @click="openUpdateDetails">查看更新详情</button>
       </div>
-      <button class="update-toast-close" type="button" :aria-label="`忽略 ${latestRelease.version} 更新提示`" @click="dismissUpdateToast"><X :size="15" /></button>
+      <button class="update-toast-close" type="button" :aria-label="`忽略 ${updateInfo.version} 更新提示`" @click="dismissUpdateToast"><X :size="15" /></button>
     </section>
     <div v-if="sftpOpen" class="modal-backdrop sftp-backdrop" @click.self="closeSftpPanel()">
       <section class="sftp-modal" role="dialog" aria-modal="true" aria-labelledby="sftp-title">
@@ -1793,25 +1954,40 @@ onUnmounted(() => {
           <button class="sftp-tool-button" type="button" title="新建目录" @click="createSftpDirectory"><FolderPlus :size="16" /></button>
           <button class="sftp-tool-button" type="button" title="上传文件" :disabled="sftpLoading" @click="uploadInput?.click()"><Upload :size="16" /></button>
           <button class="sftp-tool-button" type="button" title="刷新" :disabled="sftpLoading" @click="refreshSftp()"><RefreshCw :size="15" :class="{ spin: sftpLoading }" /></button>
-          <input ref="uploadInput" class="hidden-file-input" type="file" @change="uploadSftpFile" />
+          <button v-if="sftpLoading" class="sftp-tool-button" type="button" title="取消传输" @click="sftpCancelled = true"><X :size="15" /></button>
+          <input ref="uploadInput" class="hidden-file-input" type="file" multiple @change="uploadSftpFile" />
         </div>
-        <div class="sftp-columns"><span>名称</span><span>大小</span><span>操作</span></div>
-        <div class="sftp-list">
-          <button v-for="entry in sftpEntries" :key="entry.path" class="sftp-entry" type="button" @click="entry.isDir ? refreshSftp(entry.path) : undefined">
+        <div class="sftp-columns">
+          <button class="sftp-sort" type="button" @click="toggleSftpSort('name')">名称<span v-if="sftpSort === 'name'">{{ sftpSortAsc ? " ↑" : " ↓" }}</span></button>
+          <button class="sftp-sort" type="button" @click="toggleSftpSort('size')">大小<span v-if="sftpSort === 'size'">{{ sftpSortAsc ? " ↑" : " ↓" }}</span></button>
+          <button class="sftp-sort" type="button" @click="toggleSftpSort('modified')">修改时间<span v-if="sftpSort === 'modified'">{{ sftpSortAsc ? " ↑" : " ↓" }}</span></button>
+          <span>操作</span>
+        </div>
+        <div
+          class="sftp-list"
+          :class="{ 'sftp-drop-active': sftpDragOver }"
+          @dragover.prevent="sftpDragOver = true"
+          @dragleave.prevent="sftpDragOver = false"
+          @drop.prevent="handleSftpDrop"
+        >
+          <button v-for="entry in sortedSftpEntries" :key="entry.path" class="sftp-entry" type="button" @click="entry.isDir ? refreshSftp(entry.path) : undefined">
             <span class="sftp-entry-name"><Folder v-if="entry.isDir" :size="16" /><File v-else :size="16" /><span>{{ entry.name }}</span></span>
             <span class="sftp-entry-size">{{ entry.isDir ? "文件夹" : formatBytes(entry.size) }}</span>
+            <span class="sftp-entry-modified">{{ entry.isDir ? "—" : formatModified(entry.modified) }}</span>
             <span class="sftp-entry-actions" @click.stop>
               <button v-if="!entry.isDir" type="button" :title="`下载 ${entry.name}`" @click="downloadSftpFile(entry)"><Download :size="15" /></button>
               <button type="button" :title="`删除 ${entry.name}`" @click="deleteSftpEntry(entry)"><Trash2 :size="15" /></button>
             </span>
           </button>
-          <div v-if="!sftpLoading && sftpEntries.length === 0 && !sftpError" class="sftp-empty">此目录为空</div>
-          <div v-if="sftpLoading" class="sftp-empty">{{ sftpTransfer || "正在读取远程目录…" }}</div>
+          <div v-if="sftpDragOver" class="sftp-drop-hint">松开即可上传到当前目录</div>
+          <div v-if="!sftpLoading && sftpEntries.length === 0 && !sftpError" class="sftp-empty">此目录为空 · 可直接拖入文件上传</div>
+          <div v-if="sftpLoading" class="sftp-empty">{{ sftpTransfer || "正在读取远程目录…" }}<span v-if="sftpRate"> · {{ sftpRate }}</span></div>
           <p v-if="sftpError" class="sftp-error">{{ sftpError }}</p>
         </div>
-        <footer class="sftp-footer">通过 SSH 加密传输 · 分块传输，无文件大小限制</footer>
+        <footer class="sftp-footer">通过 SSH 加密传输 · 分块传输，支持拖拽、取消与排序<span v-if="sftpRate"> · {{ sftpRate }}</span></footer>
       </section>
     </div>
+    <AppDialog :visible="dialogVisible" :state="dialogState" @settle="dialogs.settle" />
   </main>
 </template>
 
@@ -2205,7 +2381,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .sessions-footnote { padding: 10px 4px 2px; border-top: 1px solid var(--border); color: var(--text-faint); font-size: 9px; }
 
 /* ---------- 外观设置 ---------- */
-.settings-popover { width: 268px; padding: 16px; }
+.settings-popover { width: 320px; padding: 16px; }
 .settings-title { margin-bottom: 12px; color: var(--text); font-size: 12px; font-weight: 650; }
 .settings-select { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; color: var(--text-soft); font-size: 11px; }
 .settings-select select { width: 142px; height: 32px; padding: 0 8px; }
@@ -2231,7 +2407,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .about-update .secondary-button, .about-update .primary-button { min-height: 34px; }
 .update-message, .update-error { max-width: 290px; margin: 0; font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
 .update-message { color: var(--text-soft); }
-.update-download-path { font-family: var(--mono); word-break: break-all; }
+.update-notes { max-height: 96px; overflow-y: auto; white-space: pre-line; line-height: 1.6; }
 .trust-modal { text-align: left; }
 .trust-modal .about-mark { margin-left: 0; }
 .host-fingerprint { display: block; margin-top: 14px; padding: 12px; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--accent); background: var(--surface); font-size: 11px; }
@@ -2275,8 +2451,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .sftp-path-form input { flex: 1; min-width: 0; height: 100%; padding: 0 10px; border: 0; background: transparent; font-family: var(--mono); }
 .sftp-path-form button { width: 32px; height: 100%; display: grid; place-items: center; border: 0; border-left: 1px solid var(--border); border-radius: 0 7px 7px 0; color: var(--text-soft); background: transparent; }
 .sftp-open-icon { transform: rotate(-90deg); }
-.sftp-columns, .sftp-entry { display: grid; grid-template-columns: minmax(0,1fr) 100px 84px; gap: 8px; align-items: center; }
-.sftp-columns { padding: 8px 20px; border-bottom: 1px solid var(--border); color: var(--text-faint); font-size: 9px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase; }
+.sftp-columns, .sftp-entry { display: grid; grid-template-columns: minmax(0,1fr) 90px 132px 84px; gap: 8px; align-items: center; }
+.sftp-columns { padding: 8px 20px; border-bottom: 1px solid var(--border); color: var(--text-faint); font-size: 10px; font-weight: 600; }
 .sftp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 12px 12px; }
 .sftp-entry { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text); text-align: left; background: transparent; }
 .sftp-entry:hover { background: var(--surface-muted); border-color: var(--border); }
@@ -2306,5 +2482,68 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+
+/* ---------- 会话栏：+ 与菜单并列，脱离滚动容器 ---------- */
+.session-strip-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+.session-strip-actions .new-tab-button { margin: 0; }
+.tab-list-dropdown { width: 210px; max-height: 320px; overflow-y: auto; }
+.tab-list-dropdown button { justify-content: flex-start; gap: 8px; }
+.tab-list-active, .tab-list-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
+.tab-list-dropdown .tab-live-dot { width: 6px; height: 6px; flex: 0 0 6px; }
+.connection-notice {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+  padding: 8px 16px; border-bottom: 1px solid var(--border);
+  color: var(--text-soft); background: var(--surface-muted); font-size: 10px;
+}
+.connection-notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connection-notice .secondary-button { min-height: 28px; padding: 0 10px; font-size: 10px; }
+.connection-notice .icon-button { width: 24px; height: 24px; border-radius: 6px; }
+.connection-notice .icon-button:hover { background: var(--surface); }
+
+/* ---------- 欢迎页工作台 ---------- */
+.welcome-workbench { display: flex; flex-direction: column; gap: 12px; margin-top: 24px; width: min(420px, 86vw); text-align: left; }
+.welcome-host-group { display: flex; flex-direction: column; gap: 7px; }
+.welcome-host-list { display: flex; flex-wrap: wrap; gap: 7px; }
+.welcome-host {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  min-height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 9px;
+  color: var(--text-soft); background: var(--surface); font-size: 10px;
+  transition: color .16s ease, border-color .16s ease, transform .16s ease;
+}
+.welcome-host:hover { color: var(--accent); border-color: var(--accent); transform: translateY(-1px); }
+.welcome-host span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.welcome-host small { color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
+
+/* ---------- 高级选项 ---------- */
+.advanced-options { display: flex; flex-direction: column; gap: 8px; }
+.advanced-toggle {
+  display: inline-flex; align-items: center; gap: 6px; align-self: flex-start;
+  padding: 4px 0; border: 0; color: var(--text-faint); background: transparent; font-size: 10px;
+}
+.advanced-toggle:hover { color: var(--accent); }
+.advanced-toggle .rotated { transform: rotate(180deg); }
+.advanced-fields { display: flex; flex-direction: column; gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-muted); }
+
+/* ---------- 设置分类 ---------- */
+.settings-tabs { display: flex; gap: 4px; margin: -2px 0 14px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-muted); }
+.settings-tabs button { flex: 1; min-height: 28px; border: 0; border-radius: 7px; color: var(--text-soft); background: transparent; font-size: 10px; }
+.settings-tabs button.active { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm); font-weight: 600; }
+.settings-section { display: flex; flex-direction: column; gap: 12px; }
+.settings-check { display: flex; align-items: center; gap: 8px; color: var(--text-soft); font-size: 10px; line-height: 1.5; }
+.settings-check input { accent-color: var(--accent); }
+.settings-hint { margin: 0; color: var(--text-faint); font-size: 9px; line-height: 1.7; }
+.settings-actions { display: flex; gap: 7px; }
+.settings-actions button { min-height: 30px; padding: 0 10px; font-size: 10px; }
+
+/* ---------- SFTP 排序 / 拖拽 ---------- */
+.sftp-sort { padding: 0; border: 0; color: var(--text-faint); background: transparent; font: inherit; font-weight: 600; text-align: left; }
+.sftp-sort:hover { color: var(--accent); }
+.sftp-entry-modified { color: var(--text-faint); font-family: var(--mono); font-size: 9px; white-space: nowrap; }
+.sftp-list.sftp-drop-active { outline: 2px dashed var(--accent); outline-offset: -6px; background: var(--accent-soft); }
+.sftp-drop-hint { padding: 18px; color: var(--accent); text-align: center; font-size: 11px; }
+@media (max-width: 760px) {
+  .sftp-columns, .sftp-entry { grid-template-columns: minmax(0,1fr) 60px 60px; gap: 4px; }
+  .sftp-entry-modified, .sftp-columns .sftp-sort:nth-child(3) { display: none; }
 }
 </style>
