@@ -12,7 +12,7 @@ import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import packageJson from "../package.json";
 import {
-  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, List, Plus,
+  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, Plus,
   RefreshCw, Server, Settings2, Star, TerminalSquare, Trash2, Upload, X,
 } from "lucide-vue-next";
 import "@xterm/xterm/css/xterm.css";
@@ -169,7 +169,6 @@ const disconnectReasons = reactive<Record<string, string>>({});
 const reconnectAttempts = new Map<string, number>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const settingsTab = ref<"appearance" | "terminal" | "session">("appearance");
-const tabListOpen = ref(false);
 const advancedOpen = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const sftpSort = ref<"name" | "size" | "modified">("name");
@@ -1768,14 +1767,6 @@ onUnmounted(() => {
                 <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
               </div>
             </div>
-            <div v-if="sessions.length > 1" class="window-menu-wrap">
-              <button class="window-menu-button" type="button" aria-label="所有标签" :aria-expanded="tabListOpen" @click.stop="tabListOpen = !tabListOpen; windowMenuOpen = false"><List :size="14" /></button>
-              <div v-if="tabListOpen" class="window-menu-dropdown tab-list-dropdown" @click.stop>
-                <button v-for="session in sessions" :key="session.id" type="button" :class="{ 'tab-list-active': activeSessionId === session.id }" @click="activeSessionId = session.id; tabListOpen = false">
-                  <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}
-                </button>
-              </div>
-            </div>
           </div>
         </div>
         <div v-if="activeState === 'disconnected' && disconnectReasons[activeSessionId || '']" class="connection-notice" role="status">
@@ -1805,7 +1796,10 @@ onUnmounted(() => {
             <h2>连接到你的<br /><em>下一台主机。</em></h2>
             <p v-if="runtimeAvailable">连接主机，在一个清爽的终端里开始工作。</p>
             <p v-else class="runtime-message">请通过 Tauri 桌面应用启动，以使用终端和 SSH。</p>
-            <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
+            <div class="welcome-actions">
+              <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
+              <button class="secondary-button" type="button" :disabled="!runtimeAvailable" @click="startLocalSession"><TerminalSquare :size="16" /> 本机终端</button>
+            </div>
             <div class="welcome-footnote"><span class="footnote-line"></span>{{ runtimeAvailable ? "SSH 密码安全保存" : "当前为浏览器预览" }}<span class="footnote-line"></span></div>
             <div v-if="favoriteHosts.length || recentHosts.length" class="welcome-workbench">
               <div v-if="favoriteHosts.length" class="welcome-host-group">
@@ -2104,8 +2098,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .app-titlebar { user-select: none; }
 .session-tabs {
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 92px;
   height: 100%;
   display: flex;
   align-items: center;
@@ -2166,7 +2160,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .window-menu-button:hover, .window-menu-button[aria-expanded="true"] { color: var(--text); border-color: var(--border); background: var(--surface-muted); }
 .window-menu-dropdown {
-  position: absolute; z-index: 40; top: 36px; right: 0;
+  position: absolute; z-index: 40; top: 36px; left: 0; right: auto;
   width: 196px; padding: 6px;
   border: 1px solid var(--border); border-radius: var(--radius-md);
   background: var(--sidebar); box-shadow: var(--shadow-md);
@@ -2243,6 +2237,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .welcome-content h2 em { color: var(--accent); font-style: normal; }
 .welcome-content p { margin: 0 0 22px; color: var(--text-soft); font-size: 12px; }
 .welcome-content .runtime-message { max-width: 330px; color: var(--warning); }
+.welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 .welcome-footnote { display: flex; align-items: center; gap: 10px; margin-top: 22px; color: var(--text-faint); font-size: 10px; }
 .footnote-line { width: 34px; height: 1px; background: var(--border-strong); }
 .welcome-corner { position: absolute; right: 22px; bottom: 18px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; letter-spacing: 1.5px; }
@@ -2485,12 +2480,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 
 /* ---------- 会话栏：+ 与菜单并列，脱离滚动容器 ---------- */
-.session-strip-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+.session-strip-actions { flex: 0 0 auto; margin-right: auto; display: flex; align-items: center; gap: 6px; }
 .session-strip-actions .new-tab-button { margin: 0; }
-.tab-list-dropdown { width: 210px; max-height: 320px; overflow-y: auto; }
-.tab-list-dropdown button { justify-content: flex-start; gap: 8px; }
-.tab-list-active, .tab-list-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
-.tab-list-dropdown .tab-live-dot { width: 6px; height: 6px; flex: 0 0 6px; }
 .connection-notice {
   flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
   padding: 8px 16px; border-bottom: 1px solid var(--border);
