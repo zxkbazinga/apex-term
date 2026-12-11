@@ -17,6 +17,7 @@ import {
 } from "lucide-vue-next";
 import "@xterm/xterm/css/xterm.css";
 import AppDialog from "./components/AppDialog.vue";
+import AppLogo from "./components/AppLogo.vue";
 import { createDialogs } from "./composables/useDialogs";
 import type { HostProfile } from "./lib/profiles";
 import { parseProfiles, serializeProfiles, recentProfiles, favoriteProfiles, mergeProfiles } from "./lib/profiles";
@@ -1791,7 +1792,7 @@ onUnmounted(() => {
         </div>
         <div v-if="sessions.length === 0" class="welcome-stage">
           <div class="welcome-content">
-            <div class="welcome-art"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="welcome-terminal"><span>$_</span><i></i></div><div class="art-spark spark-one">+</div><div class="art-spark spark-two">·</div></div>
+            <AppLogo :size="96" class="welcome-logo" />
             <div class="welcome-kicker"><span></span> SECURE SHELL, SIMPLIFIED</div>
             <h2>连接到你的<br /><em>下一台主机。</em></h2>
             <p v-if="runtimeAvailable">连接主机，在一个清爽的终端里开始工作。</p>
@@ -1878,7 +1879,7 @@ onUnmounted(() => {
     <div v-if="aboutOpen" class="modal-backdrop" @click.self="aboutOpen = false">
       <section class="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title">
         <button class="icon-button modal-close" type="button" aria-label="关闭关于窗口" @click="aboutOpen = false"><X :size="18" /></button>
-        <div class="about-mark"><TerminalSquare :size="25" /></div>
+        <AppLogo :size="52" class="about-logo" />
         <h2 id="about-title">apex.term</h2>
         <p class="about-version">版本 {{ APP_VERSION }}</p>
         <p class="about-description">一款简洁的桌面终端与 SSH 会话管理工具。</p>
@@ -2038,6 +2039,10 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --radius-lg: 18px;
   --mono: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f4f7f0 52%, #eaf0e6 100%);
+  --logo-bg: #2c7d54;
+  --logo-border: #1f6040;
+  --logo-ink: #ffffff;
+  --logo-accent: #9ae8b7;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -2071,12 +2076,15 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --shadow-md: 0 16px 42px #0008;
   --shadow-lg: 0 32px 96px #000c, 0 8px 26px #0007;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #222a2a 0%, #171d1e 55%, #101516 100%);
+  --logo-bg: #0f1213;
+  --logo-border: #242b2d;
+  --logo-ink: #ffffff;
+  --logo-accent: #6fd39a;
   color-scheme: dark;
 }
 
 @keyframes fade-up { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: none; } }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes blink { to { visibility: hidden; } }
 @keyframes pulse { 50% { opacity: .4; } }
 .spin { animation: spin 1.1s linear infinite; }
 
@@ -2216,21 +2224,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   mask-image: radial-gradient(ellipse at center, #000 10%, transparent 72%);
 }
 .welcome-content { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding: 32px 22px; text-align: center; animation: fade-up .55s cubic-bezier(.2,.8,.2,1) both; }
-.welcome-art { position: relative; width: 140px; height: 118px; margin-bottom: 18px; display: grid; place-items: center; }
-.orbit { position: absolute; width: 114px; height: 68px; border: 1px solid var(--border-strong); border-radius: 50%; transform: rotate(-28deg); }
-.orbit-two { width: 92px; height: 94px; border-color: var(--border); transform: rotate(36deg); }
-.welcome-terminal {
-  position: relative; width: 66px; height: 54px;
-  display: flex; align-items: center; padding-left: 14px;
-  border: 1px solid var(--accent); border-radius: 10px;
-  color: var(--accent-bright); background: var(--accent);
-  box-shadow: 0 12px 26px #1d5c3833;
-  font-family: var(--mono); font-size: 19px;
-}
-.welcome-terminal i { position: absolute; right: 14px; bottom: 15px; width: 7px; height: 2px; background: var(--accent-bright); animation: blink 1.2s steps(2, start) infinite; }
-.art-spark { position: absolute; color: var(--accent); font-family: var(--mono); font-size: 18px; }
-.spark-one { top: 4px; right: 16px; }
-.spark-two { bottom: 6px; left: 10px; color: var(--warning); font-size: 28px; }
+.welcome-logo { margin-bottom: 22px; }
 .welcome-kicker { display: flex; align-items: center; gap: 8px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; font-weight: 600; letter-spacing: 2px; }
 .welcome-kicker span { width: 18px; height: 1px; background: var(--accent); }
 .welcome-content h2 { margin: 14px 0 10px; color: var(--text); font-size: 34px; font-weight: 650; line-height: 1.24; letter-spacing: -.6px; }
@@ -2391,6 +2385,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .wallpaper-hint { color: var(--text-faint); font-size: 9px; }
 
 /* ---------- 关于 / 指纹信任 / 删除确认 ---------- */
+.about-logo { margin: 4px auto 14px; }
 .about-mark { width: 52px; height: 52px; display: grid; place-items: center; margin: 4px auto 14px; border: 1px solid var(--border); border-radius: 14px; color: var(--accent); background: var(--accent-soft); }
 .about-modal h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.4px; }
 .about-version { margin: 7px 0 16px; color: var(--text-faint); font-family: var(--mono); font-size: 10px; }
@@ -2467,7 +2462,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .terminal-stage { margin: 10px; }
   .terminal-mount { inset: 10px; }
   .welcome-content h2 { font-size: 28px; }
-  .welcome-art { transform: scale(.88); margin-bottom: 8px; }
+  .welcome-logo { width: 76px; height: 76px; margin-bottom: 10px; }
   .sftp-columns, .sftp-entry { grid-template-columns: minmax(0,1fr) 68px 68px; gap: 4px; }
   .sftp-columns { padding: 8px 12px; }
   .sftp-header { padding: 13px; }
