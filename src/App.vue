@@ -12,11 +12,12 @@ import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import packageJson from "../package.json";
 import {
-  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, List, Plus,
+  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, Plus,
   RefreshCw, Server, Settings2, Star, TerminalSquare, Trash2, Upload, X,
 } from "lucide-vue-next";
 import "@xterm/xterm/css/xterm.css";
 import AppDialog from "./components/AppDialog.vue";
+import AppLogo from "./components/AppLogo.vue";
 import { createDialogs } from "./composables/useDialogs";
 import type { HostProfile } from "./lib/profiles";
 import { parseProfiles, serializeProfiles, recentProfiles, favoriteProfiles, mergeProfiles } from "./lib/profiles";
@@ -169,7 +170,6 @@ const disconnectReasons = reactive<Record<string, string>>({});
 const reconnectAttempts = new Map<string, number>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const settingsTab = ref<"appearance" | "terminal" | "session">("appearance");
-const tabListOpen = ref(false);
 const advancedOpen = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const sftpSort = ref<"name" | "size" | "modified">("name");
@@ -1768,14 +1768,6 @@ onUnmounted(() => {
                 <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
               </div>
             </div>
-            <div v-if="sessions.length > 1" class="window-menu-wrap">
-              <button class="window-menu-button" type="button" aria-label="所有标签" :aria-expanded="tabListOpen" @click.stop="tabListOpen = !tabListOpen; windowMenuOpen = false"><List :size="14" /></button>
-              <div v-if="tabListOpen" class="window-menu-dropdown tab-list-dropdown" @click.stop>
-                <button v-for="session in sessions" :key="session.id" type="button" :class="{ 'tab-list-active': activeSessionId === session.id }" @click="activeSessionId = session.id; tabListOpen = false">
-                  <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}
-                </button>
-              </div>
-            </div>
           </div>
         </div>
         <div v-if="activeState === 'disconnected' && disconnectReasons[activeSessionId || '']" class="connection-notice" role="status">
@@ -1800,12 +1792,15 @@ onUnmounted(() => {
         </div>
         <div v-if="sessions.length === 0" class="welcome-stage">
           <div class="welcome-content">
-            <div class="welcome-art"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="welcome-terminal"><span>$_</span><i></i></div><div class="art-spark spark-one">+</div><div class="art-spark spark-two">·</div></div>
+            <AppLogo :size="96" class="welcome-logo" />
             <div class="welcome-kicker"><span></span> SECURE SHELL, SIMPLIFIED</div>
             <h2>连接到你的<br /><em>下一台主机。</em></h2>
             <p v-if="runtimeAvailable">连接主机，在一个清爽的终端里开始工作。</p>
             <p v-else class="runtime-message">请通过 Tauri 桌面应用启动，以使用终端和 SSH。</p>
-            <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
+            <div class="welcome-actions">
+              <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
+              <button class="secondary-button" type="button" :disabled="!runtimeAvailable" @click="startLocalSession"><TerminalSquare :size="16" /> 本机终端</button>
+            </div>
             <div class="welcome-footnote"><span class="footnote-line"></span>{{ runtimeAvailable ? "SSH 密码安全保存" : "当前为浏览器预览" }}<span class="footnote-line"></span></div>
             <div v-if="favoriteHosts.length || recentHosts.length" class="welcome-workbench">
               <div v-if="favoriteHosts.length" class="welcome-host-group">
@@ -1884,7 +1879,7 @@ onUnmounted(() => {
     <div v-if="aboutOpen" class="modal-backdrop" @click.self="aboutOpen = false">
       <section class="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title">
         <button class="icon-button modal-close" type="button" aria-label="关闭关于窗口" @click="aboutOpen = false"><X :size="18" /></button>
-        <div class="about-mark"><TerminalSquare :size="25" /></div>
+        <AppLogo :size="52" class="about-logo" />
         <h2 id="about-title">apex.term</h2>
         <p class="about-version">版本 {{ APP_VERSION }}</p>
         <p class="about-description">一款简洁的桌面终端与 SSH 会话管理工具。</p>
@@ -2044,6 +2039,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --radius-lg: 18px;
   --mono: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f4f7f0 52%, #eaf0e6 100%);
+  --logo-bg: #e3f1e7;
+  --logo-ink: #1f4a31;
+  --logo-accent: #2c7d54;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -2077,12 +2075,14 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --shadow-md: 0 16px 42px #0008;
   --shadow-lg: 0 32px 96px #000c, 0 8px 26px #0007;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #222a2a 0%, #171d1e 55%, #101516 100%);
+  --logo-bg: #2c3836;
+  --logo-ink: #e8eeea;
+  --logo-accent: #6fd39a;
   color-scheme: dark;
 }
 
 @keyframes fade-up { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: none; } }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes blink { to { visibility: hidden; } }
 @keyframes pulse { 50% { opacity: .4; } }
 .spin { animation: spin 1.1s linear infinite; }
 
@@ -2104,8 +2104,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .app-titlebar { user-select: none; }
 .session-tabs {
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 92px;
   height: 100%;
   display: flex;
   align-items: center;
@@ -2166,7 +2166,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .window-menu-button:hover, .window-menu-button[aria-expanded="true"] { color: var(--text); border-color: var(--border); background: var(--surface-muted); }
 .window-menu-dropdown {
-  position: absolute; z-index: 40; top: 36px; right: 0;
+  position: absolute; z-index: 40; top: 36px; left: 0; right: auto;
   width: 196px; padding: 6px;
   border: 1px solid var(--border); border-radius: var(--radius-md);
   background: var(--sidebar); box-shadow: var(--shadow-md);
@@ -2222,27 +2222,14 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   mask-image: radial-gradient(ellipse at center, #000 10%, transparent 72%);
 }
 .welcome-content { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding: 32px 22px; text-align: center; animation: fade-up .55s cubic-bezier(.2,.8,.2,1) both; }
-.welcome-art { position: relative; width: 140px; height: 118px; margin-bottom: 18px; display: grid; place-items: center; }
-.orbit { position: absolute; width: 114px; height: 68px; border: 1px solid var(--border-strong); border-radius: 50%; transform: rotate(-28deg); }
-.orbit-two { width: 92px; height: 94px; border-color: var(--border); transform: rotate(36deg); }
-.welcome-terminal {
-  position: relative; width: 66px; height: 54px;
-  display: flex; align-items: center; padding-left: 14px;
-  border: 1px solid var(--accent); border-radius: 10px;
-  color: var(--accent-bright); background: var(--accent);
-  box-shadow: 0 12px 26px #1d5c3833;
-  font-family: var(--mono); font-size: 19px;
-}
-.welcome-terminal i { position: absolute; right: 14px; bottom: 15px; width: 7px; height: 2px; background: var(--accent-bright); animation: blink 1.2s steps(2, start) infinite; }
-.art-spark { position: absolute; color: var(--accent); font-family: var(--mono); font-size: 18px; }
-.spark-one { top: 4px; right: 16px; }
-.spark-two { bottom: 6px; left: 10px; color: var(--warning); font-size: 28px; }
+.welcome-logo { margin-bottom: 22px; }
 .welcome-kicker { display: flex; align-items: center; gap: 8px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; font-weight: 600; letter-spacing: 2px; }
 .welcome-kicker span { width: 18px; height: 1px; background: var(--accent); }
 .welcome-content h2 { margin: 14px 0 10px; color: var(--text); font-size: 34px; font-weight: 650; line-height: 1.24; letter-spacing: -.6px; }
 .welcome-content h2 em { color: var(--accent); font-style: normal; }
 .welcome-content p { margin: 0 0 22px; color: var(--text-soft); font-size: 12px; }
 .welcome-content .runtime-message { max-width: 330px; color: var(--warning); }
+.welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 .welcome-footnote { display: flex; align-items: center; gap: 10px; margin-top: 22px; color: var(--text-faint); font-size: 10px; }
 .footnote-line { width: 34px; height: 1px; background: var(--border-strong); }
 .welcome-corner { position: absolute; right: 22px; bottom: 18px; color: var(--text-faint); font-family: var(--mono); font-size: 9px; letter-spacing: 1.5px; }
@@ -2396,6 +2383,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .wallpaper-hint { color: var(--text-faint); font-size: 9px; }
 
 /* ---------- 关于 / 指纹信任 / 删除确认 ---------- */
+.about-logo { margin: 4px auto 14px; }
 .about-mark { width: 52px; height: 52px; display: grid; place-items: center; margin: 4px auto 14px; border: 1px solid var(--border); border-radius: 14px; color: var(--accent); background: var(--accent-soft); }
 .about-modal h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.4px; }
 .about-version { margin: 7px 0 16px; color: var(--text-faint); font-family: var(--mono); font-size: 10px; }
@@ -2472,7 +2460,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .terminal-stage { margin: 10px; }
   .terminal-mount { inset: 10px; }
   .welcome-content h2 { font-size: 28px; }
-  .welcome-art { transform: scale(.88); margin-bottom: 8px; }
+  .welcome-logo { width: 76px; height: 76px; margin-bottom: 10px; }
   .sftp-columns, .sftp-entry { grid-template-columns: minmax(0,1fr) 68px 68px; gap: 4px; }
   .sftp-columns { padding: 8px 12px; }
   .sftp-header { padding: 13px; }
@@ -2485,12 +2473,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 
 /* ---------- 会话栏：+ 与菜单并列，脱离滚动容器 ---------- */
-.session-strip-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+.session-strip-actions { flex: 0 0 auto; margin-right: auto; display: flex; align-items: center; gap: 6px; }
 .session-strip-actions .new-tab-button { margin: 0; }
-.tab-list-dropdown { width: 210px; max-height: 320px; overflow-y: auto; }
-.tab-list-dropdown button { justify-content: flex-start; gap: 8px; }
-.tab-list-active, .tab-list-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
-.tab-list-dropdown .tab-live-dot { width: 6px; height: 6px; flex: 0 0 6px; }
 .connection-notice {
   flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
   padding: 8px 16px; border-bottom: 1px solid var(--border);
