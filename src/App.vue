@@ -1742,7 +1742,7 @@ onUnmounted(() => {
 
     <div class="app-body">
       <section class="main-panel">
-        <div v-if="showSessionStrip" class="session-strip" :class="{ 'app-titlebar': showWindowMenu }">
+        <div v-if="showSessionStrip" class="session-strip" :class="{ 'app-titlebar': showWindowMenu, 'no-sessions': sessions.length === 0 }">
           <div class="session-tabs">
             <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
               <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
@@ -1794,8 +1794,8 @@ onUnmounted(() => {
           <div class="welcome-content">
             <AppLogo :size="96" class="welcome-logo" />
             <div class="welcome-kicker"><span></span> SECURE SHELL, SIMPLIFIED</div>
-            <h2>连接到你的<br /><em>下一台主机。</em></h2>
-            <p v-if="runtimeAvailable">连接主机，在一个清爽的终端里开始工作。</p>
+            <h2>从本机出发，<br /><em>连接下一台主机。</em></h2>
+            <p v-if="runtimeAvailable">本机 Shell 与远程主机，都在同一个清爽的终端里。</p>
             <p v-else class="runtime-message">请通过 Tauri 桌面应用启动，以使用终端和 SSH。</p>
             <div class="welcome-actions">
               <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
@@ -2114,6 +2114,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   scrollbar-width: none;
 }
 .session-tabs::-webkit-scrollbar { display: none; }
+.session-strip.no-sessions .session-tabs { display: none; }
 .session-tab {
   min-width: 92px;
   max-width: 230px;

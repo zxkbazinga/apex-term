@@ -61,7 +61,7 @@ npm run tauri dev
 
 ## 发布
 
-GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。PR 与合并操作不会触发任何构建；推送 `v*` tag 才会触发三平台正式构建并创建 GitHub Release，产物包括 macOS DMG、Windows MSI/NSIS、Linux AppImage/DEB/RPM，以及更新包与 `.sig`。
+GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。PR 与合并操作不会触发任何构建；推送 `v*` tag 才会触发四组构建任务并创建 GitHub Release：macOS Apple Silicon、macOS Intel、Windows x64、Linux x64。产物包括 macOS 双架构 DMG、Windows MSI/NSIS、Linux AppImage/DEB/RPM，以及更新包与 `.sig`。
 
 首个版本基准为 `0.1.0`。日常提交无需手动更新版本文件：正式构建时会从 tag 设置应用版本。
 
@@ -77,7 +77,7 @@ npm run release
 
 ## 自动更新
 
-桌面版通过 Tauri updater 插件读取 Release 中的 `latest.json` 更新清单，下载更新包后用内置公钥校验签名，验签通过才会安装。首次生成密钥对：
+桌面版通过 Tauri updater 插件读取 Release 中的 `latest.json` 更新清单，下载更新包后用内置公钥校验签名，验签通过才会安装；并开启 `requireSignedVersion`，要求签名中绑定的版本与清单声明的版本一致，避免版本号与更新包错配。首次生成密钥对：
 
 ```shell
 npm run tauri signer generate -- -w ~/.tauri/apex-term.key
@@ -90,11 +90,11 @@ npm run tauri signer generate -- -w ~/.tauri/apex-term.key
 | `TAURI_SIGNING_PRIVATE_KEY` | `~/.tauri/apex-term.key` 的完整文件内容 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
+推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。macOS 同时在 Apple Silicon 与 Intel 两种 runner 上原生构建，`latest.json` 分别提供 `darwin-aarch64` 与 `darwin-x86_64` 两个平台条目，Intel Mac 也能正常收到自动更新；发布前会检查资产重名，避免不同架构的安装包互相覆盖。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
 
 ## 安装
 
-从 Releases 下载对应平台的安装包即可。应用使用 macOS ad-hoc 签名，不需要 Apple Developer ID 证书。ad-hoc 签名不等于 Developer ID 签名或 Apple 公证；从浏览器下载并安装后，如果 Gatekeeper 仍阻止打开，可在系统终端执行以下命令移除隔离属性，然后重新打开应用。
+从 Releases 下载对应平台的安装包即可；macOS 提供 Apple Silicon（`aarch64`）与 Intel（`x64`）两个 DMG，按芯片选择。应用使用 macOS ad-hoc 签名，不需要 Apple Developer ID 证书。ad-hoc 签名不等于 Developer ID 签名或 Apple 公证；从浏览器下载并安装后，如果 Gatekeeper 仍阻止打开，可在系统终端执行以下命令移除隔离属性，然后重新打开应用。
 
 ```shell
 sudo xattr -dr com.apple.quarantine /Applications/ApexTerm.app

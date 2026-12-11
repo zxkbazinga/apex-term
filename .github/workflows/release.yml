@@ -15,9 +15,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macOS
+          - platform: macOS ARM64
             runs-on: macos-latest
-            artifact-name: macos-artifacts
+            artifact-name: macos-aarch64-artifacts
+            notes: true
+          - platform: macOS Intel
+            runs-on: macos-15-intel
+            artifact-name: macos-x86_64-artifacts
           - platform: Windows x64
             runs-on: windows-latest
             artifact-name: windows-x64-artifacts
@@ -91,7 +95,7 @@ jobs:
         run: npm run tauri build
 
       - name: Generate release notes
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.platform == 'macOS'
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.notes == true
         env:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           REPOSITORY_URL: https://github.com/zxkbazinga/apex-term.git
@@ -99,7 +103,7 @@ jobs:
         run: npm run release:notes
 
       - name: Verify bundled OpenSSL is statically linked
-        if: matrix.platform == 'macOS'
+        if: startsWith(matrix.platform, 'macOS')
         shell: bash
         run: |
           app_binary="$(find src-tauri/target/release/bundle/macos -type f -path '*/Contents/MacOS/*' -print -quit)"
@@ -127,7 +131,7 @@ jobs:
           retention-days: 1
 
       - name: Upload release notes
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.platform == 'macOS'
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.notes == true
         uses: actions/upload-artifact@v7
         with:
           name: release-notes
@@ -146,11 +150,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Download macOS artifacts
+      - name: Download macOS ARM64 artifacts
         uses: actions/download-artifact@v7
         with:
-          name: macos-artifacts
-          path: artifacts/macos
+          name: macos-aarch64-artifacts
+          path: artifacts/macos-aarch64
+
+      - name: Download macOS Intel artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-x86_64-artifacts
+          path: artifacts/macos-x86_64
 
       - name: Download Windows x64 artifacts
         uses: actions/download-artifact@v7
@@ -168,7 +178,7 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: release-notes
-          path: artifacts/macos
+          path: artifacts/macos-aarch64
 
       - name: Generate updater manifest
         env:
@@ -177,9 +187,14 @@ jobs:
           node scripts/update-manifest.mjs generate \
             artifacts \
             "$RELEASE_TAG" \
-            artifacts/macos/release-notes.md \
+            artifacts/macos-aarch64/release-notes.md \
             latest.json
           find artifacts -name 'update-info*.json' -delete
+          dupes="$(find artifacts -type f -printf '%f\n' | sort | uniq -d)"
+          if [ -n "$dupes" ]; then
+            echo "::error::Release 资产存在同名文件，后上传的会覆盖先上传的：$dupes"
+            exit 1
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -187,9 +202,10 @@ jobs:
           name: ${{ github.ref_name }}
           draft: false
           prerelease: false
-          body_path: artifacts/macos/release-notes.md
+          body_path: artifacts/macos-aarch64/release-notes.md
           files: |
-            artifacts/macos/*
+            artifacts/macos-aarch64/*
+            artifacts/macos-x86_64/*
             artifacts/windows-x64/*
             artifacts/linux-x64/*
             latest.json
