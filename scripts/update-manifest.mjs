@@ -35,41 +35,61 @@ const PUBLISH_SUFFIXES = [
   ".dmg", ".msi", ".exe", ".appimage", ".deb", ".rpm",
   ".app.tar.gz", ".sig",
 ];
+const MAC_UPDATER_SUFFIX = ".app.tar.gz";
 
 function collect(bundleDir, outDir) {
   const files = walk(bundleDir);
   if (files.length === 0) throw new Error(`构建产物目录为空或不存在：${bundleDir}`);
   mkdirSync(outDir, { recursive: true });
 
-  const copied = [];
-  for (const file of files) {
-    const name = basename(file);
-    if (!PUBLISH_SUFFIXES.some((suffix) => name.toLowerCase().endsWith(suffix))) continue;
-    copyFileSync(file, join(outDir, name));
-    if (!copied.includes(name)) copied.push(name);
-  }
+  const publishable = files.filter((file) =>
+    PUBLISH_SUFFIXES.some((suffix) => basename(file).toLowerCase().endsWith(suffix)));
+  const names = [...new Set(publishable.map((file) => basename(file)))];
 
-  const withSig = (name) => copied.includes(`${name}.sig`);
+  const withSig = (name) => names.includes(`${name}.sig`);
   const candidates = [
-    copied.filter((name) => name.toLowerCase().endsWith(".app.tar.gz")),
-    copied.filter((name) => name.toLowerCase().endsWith(".exe")),
-    copied.filter((name) => name.toLowerCase().endsWith(".msi")),
-    copied.filter((name) => name.toLowerCase().endsWith(".appimage")),
+    names.filter((name) => name.toLowerCase().endsWith(".app.tar.gz")),
+    names.filter((name) => name.toLowerCase().endsWith(".exe")),
+    names.filter((name) => name.toLowerCase().endsWith(".msi")),
+    names.filter((name) => name.toLowerCase().endsWith(".appimage")),
   ];
-  let fileName = null;
+  let sourceName = null;
   for (const group of candidates) {
-    fileName = group.find(withSig) ?? null;
-    if (fileName) break;
+    sourceName = group.find(withSig) ?? null;
+    if (sourceName) break;
   }
-  if (!fileName) {
+  if (!sourceName) {
     throw new Error("未找到带 .sig 签名的更新包；请确认 TAURI_SIGNING_PRIVATE_KEY 已注入且签名成功");
   }
-  const signature = readFileSync(join(outDir, `${fileName}.sig`), "utf8").trim();
-  if (!signature) throw new Error(`签名文件为空：${fileName}.sig`);
 
-  const info = { target: targetFromEnv(), fileName, signature };
+  const target = targetFromEnv();
+  // Tauri v2 的 macOS 更新包固定叫 <productName>.app.tar.gz，不带架构；
+  // ARM64 与 Intel 两个 runner 产出同名文件，发布到扁平的 Release 资产空间
+  // 会互相覆盖。按 target 重命名，让 latest.json 中两个 darwin 条目各指向自己的包。
+  // 其他平台的更新包名自带版本/架构，保持原名以免影响用户下载的安装包。
+  const packageName = sourceName.toLowerCase().endsWith(MAC_UPDATER_SUFFIX)
+    ? `${sourceName.slice(0, -MAC_UPDATER_SUFFIX.length)}_${target}${MAC_UPDATER_SUFFIX}`
+    : sourceName;
+  const signatureName = `${packageName}.sig`;
+  const renamed = new Map([
+    [sourceName, packageName],
+    [`${sourceName}.sig`, signatureName],
+  ]);
+
+  const copied = [];
+  for (const file of publishable) {
+    const name = basename(file);
+    const outName = renamed.get(name) ?? name;
+    copyFileSync(file, join(outDir, outName));
+    if (!copied.includes(outName)) copied.push(outName);
+  }
+
+  const signature = readFileSync(join(outDir, signatureName), "utf8").trim();
+  if (!signature) throw new Error(`签名文件为空：${signatureName}`);
+
+  const info = { target, fileName: packageName, signature };
   writeFileSync(join(outDir, "update-info.json"), JSON.stringify(info, null, 2) + "\n");
-  console.log(`[collect] target=${info.target} package=${fileName} files=${copied.length}`);
+  console.log(`[collect] target=${info.target} package=${packageName} files=${copied.length}`);
 }
 
 function generate(artifactsRoot, tag, notesPath, outFile) {
@@ -84,12 +104,18 @@ function generate(artifactsRoot, tag, notesPath, outFile) {
   }
 
   const platforms = {};
+  const packageOwners = new Map();
   for (const file of infos) {
     const info = JSON.parse(readFileSync(file, "utf8"));
     if (!info.target || !info.fileName || !info.signature) {
       throw new Error(`更新信息不完整：${file}`);
     }
     if (platforms[info.target]) throw new Error(`平台标识重复：${info.target}`);
+    const owner = packageOwners.get(info.fileName);
+    if (owner) {
+      throw new Error(`不同平台使用了同名更新包：${info.fileName}（${owner} 与 ${info.target}）`);
+    }
+    packageOwners.set(info.fileName, info.target);
     platforms[info.target] = {
       signature: info.signature,
       url: `https://github.com/${REPO}/releases/download/${tag}/${encodeURIComponent(info.fileName)}`,
