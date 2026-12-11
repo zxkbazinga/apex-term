@@ -22,6 +22,17 @@ fn app_exit(app: AppHandle) {
     app.exit(0);
 }
 
+/// 读取 ~/.ssh/config 原文交给前端解析；只读，不解析或外传任何凭据内容。
+#[tauri::command]
+fn read_ssh_config() -> Result<String, String> {
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .map_err(|_| "无法确定用户主目录".to_string())?;
+    let path = Path::new(&home).join(".ssh").join("config");
+    std::fs::read_to_string(&path)
+        .map_err(|error| format!("读取 {} 失败：{}", path.display(), error))
+}
+
 fn credential_entry(profile_id: &str) -> Result<Entry, String> {
     Entry::new(CREDENTIAL_SERVICE, profile_id)
         .map_err(|error| format!("无法访问系统凭据管理器：{error}"))
@@ -1137,6 +1148,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_exit,
+            read_ssh_config,
             credential_store,
             credential_get,
             credential_delete,
