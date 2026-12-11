@@ -78,7 +78,7 @@ git pull --ff-only origin main
 npm run release
 ```
 
-需要发布 minor 或 major 版本时，可运行 `npm run release -- minor` 或 `npm run release -- major`。发布命令只检查 `main` 与 GitHub `origin/main` 完全一致、工作区干净且 tag 尚不存在，然后创建并推送 tag；它不会修改或推送 `main`。推送 tag 后会触发三平台正式构建和 GitHub Release。推送 `dev` 会运行单元测试与类型检查（`.github/workflows/ci.yml`）；PR 与合并不触发构建。
+需要发布 minor 或 major 版本时，可运行 `npm run release -- minor` 或 `npm run release -- major`。发布命令只检查 `main` 与 GitHub `origin/main` 完全一致、工作区干净且 tag 尚不存在，然后创建并推送 tag；它不会修改或推送 `main`。推送 tag 后会触发四组正式构建（macOS ARM64 / macOS Intel / Windows x64 / Linux x64）和 GitHub Release。推送 `dev` 会运行单元测试与类型检查（`.github/workflows/ci.yml`）；PR 与合并不触发构建。
 
 ## 自动更新
 
@@ -95,7 +95,7 @@ npm run tauri signer generate -- -w ~/.tauri/apex-term.key
 | `TAURI_SIGNING_PRIVATE_KEY` | `~/.tauri/apex-term.key` 的完整文件内容 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。macOS 同时在 Apple Silicon 与 Intel 两种 runner 上原生构建，`latest.json` 分别提供 `darwin-aarch64` 与 `darwin-x86_64` 两个平台条目，Intel Mac 也能正常收到自动更新；发布前会检查资产重名，避免不同架构的安装包互相覆盖。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
+推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。macOS 同时在 Apple Silicon 与 Intel 两种 runner 上原生构建，`latest.json` 分别提供 `darwin-aarch64` 与 `darwin-x86_64` 两个平台条目，Intel Mac 也能正常收到自动更新；macOS 更新包按架构重命名（如 `ApexTerm_darwin-aarch64.app.tar.gz`），发布前还会检查资产重名，避免不同架构的更新包互相覆盖。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
 
 ## 安装
 
