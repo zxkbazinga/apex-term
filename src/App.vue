@@ -12,8 +12,8 @@ import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import packageJson from "../package.json";
 import {
-  ArrowRight, Check, ChevronDown, Clock, Download, File, Folder, FolderPlus, Plus,
-  RefreshCw, Server, Settings2, Star, TerminalSquare, Trash2, Upload, X,
+  ArrowRight, Check, ChevronDown, Clock, Columns2, Download, File, Folder, FolderPlus, LayoutGrid,
+  Plus, Radio, RefreshCw, Rows2, Server, Settings2, Star, TerminalSquare, Trash2, Upload, X,
 } from "lucide-vue-next";
 import "@xterm/xterm/css/xterm.css";
 import AppDialog from "./components/AppDialog.vue";
@@ -21,6 +21,8 @@ import AppLogo from "./components/AppLogo.vue";
 import { createDialogs } from "./composables/useDialogs";
 import type { HostProfile } from "./lib/profiles";
 import { parseProfiles, serializeProfiles, recentProfiles, favoriteProfiles, mergeProfiles } from "./lib/profiles";
+import { parseSshConfig } from "./lib/sshConfig";
+import { SessionLogBuffer } from "./lib/sessionLog";
 import { TRUST_STORAGE_KEY, endpointKey as trustEndpointKey, parseTrustMap, getTrusted, withTrusted, withoutTrusted, serializeTrustMap } from "./lib/hostTrust";
 
 type AuthMethod = "password" | "privateKey";
@@ -76,6 +78,27 @@ const sessionStates = reactive<Record<string, ConnectionState>>({});
 const sessions = ref<TerminalSession[]>([]);
 const activeSessionId = ref<string | null>(null);
 const activeSession = computed(() => sessions.value.find((session) => session.id === activeSessionId.value) || null);
+
+type SplitMode = "none" | "vertical" | "horizontal" | "quad";
+type CommandSnippet = { id: string; label: string; command: string };
+const SPLIT_PANE_LIMIT = 4;
+const SNIPPETS_STORAGE_KEY = "apex-command-snippets";
+const splitMode = ref<SplitMode>("none");
+const splitSessionIds = ref<string[]>([]);
+const splitPickerOpen = ref(false);
+const contextMenu = ref<{ x: number; y: number } | null>(null);
+const broadcastEnabled = ref(false);
+const snippetLabel = ref("");
+const snippetCommand = ref("");
+const splitActive = computed(() => splitMode.value !== "none");
+const visibleSessionIds = computed(() => {
+  if (!splitActive.value) return activeSessionId.value ? [activeSessionId.value] : [];
+  return splitSessionIds.value
+    .filter((id) => sessions.value.some((session) => session.id === id))
+    .slice(0, SPLIT_PANE_LIMIT);
+});
+const splitCandidates = computed(() => sessions.value.filter((session) => !visibleSessionIds.value.includes(session.id)));
+const snippets = ref<CommandSnippet[]>(parseSnippets(storageGet(SNIPPETS_STORAGE_KEY)));
 const runtimeAvailable = ref(isTauri());
 const availableThemes: { id: ThemeName; label: string }[] = [
   { id: "graphite", label: "石墨灰" },
@@ -140,6 +163,7 @@ const sftpOpen = ref(false);
 const sftpSessionId = ref<string | null>(null);
 const sftpPath = ref(".");
 const sftpEntries = ref<SftpEntry[]>([]);
+const sftpSelected = ref<string[]>([]);
 const sftpLoading = ref(false);
 const sftpError = ref("");
 const sftpTransfer = ref("");
@@ -182,6 +206,7 @@ const credentialCache = new Map<string, AuthInput>();
 const sshCredentials = new Map<string, AuthInput>();
 const terminalElements = new Map<string, HTMLElement>();
 const terminalRuntimes = new Map<string, TerminalRuntime>();
+const sessionLogs = new Map<string, SessionLogBuffer>();
 const pendingCredentials = new Map<string, AuthInput>();
 
 function currentAuthInput(): AuthInput {
@@ -247,6 +272,10 @@ let rejectHostTrust: ((error: Error) => void) | undefined;
 let unlistenNativeMenu: (() => void) | undefined;
 
 function handleApplicationShortcut(event: KeyboardEvent) {
+  if (event.key === "Escape" && contextMenu.value) {
+    contextMenu.value = null;
+    return;
+  }
   if (event.repeat || (!event.metaKey && !event.ctrlKey)) return;
   const key = event.key.toLowerCase();
   if (key === "q" && runtimeAvailable.value) {
@@ -289,6 +318,37 @@ function handleApplicationShortcut(event: KeyboardEvent) {
     event.preventDefault();
     event.stopImmediatePropagation();
     document.execCommand("undo");
+    return;
+  }
+  if (key === "d" && runtimeAvailable.value) {
+    const target = event.target;
+    const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLElement && target.isContentEditable);
+    if (typing || isModalOpen.value || hostTrustRequest.value || aboutOpen.value) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.shiftKey) setSplitMode("quad");
+    else setSplitMode(splitActive.value && splitMode.value === "vertical" ? "none" : "vertical");
+    return;
+  }
+  if (key === "h" && event.shiftKey && runtimeAvailable.value) {
+    const target = event.target;
+    const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLElement && target.isContentEditable);
+    if (typing || isModalOpen.value || hostTrustRequest.value || aboutOpen.value) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    setSplitMode(splitActive.value && splitMode.value === "horizontal" ? "none" : "horizontal");
+    return;
+  }
+  if (key === "b" && event.shiftKey && splitActive.value) {
+    const target = event.target;
+    const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLElement && target.isContentEditable);
+    if (typing || isModalOpen.value || hostTrustRequest.value || aboutOpen.value) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    toggleBroadcast();
     return;
   }
   if (key === "r" && runtimeAvailable.value && activeSession.value) {
@@ -518,6 +578,26 @@ function exportProfiles() {
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function exportSessionLog() {
+  const id = activeSessionId.value;
+  const buffer = id ? sessionLogs.get(id) : undefined;
+  if (!buffer || !buffer.length) {
+    void dialogs.alert("当前会话还没有可导出的终端输出。", "导出会话日志");
+    return;
+  }
+  const rawName = activeSession.value?.kind === "local" ? "本机" : (activeSession.value?.profile.name || "会话");
+  const name = rawName.replace(/[^\w\u4e00-\u9fa5-]+/g, "-") || "会话";
+  const blob = new Blob([buffer.text()], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `apex-term-${name}-${new Date().toISOString().slice(0, 10)}.log`;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 async function importProfiles(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -534,6 +614,27 @@ async function importProfiles(event: Event) {
     void dialogs.alert(`读取文件失败：${String(error)}`, "导入失败");
   }
 }
+const sshConfigImporting = ref(false);
+async function importSshConfig() {
+  if (!runtimeAvailable.value || sshConfigImporting.value) return;
+  sshConfigImporting.value = true;
+  try {
+    const text = await invoke<string>("read_ssh_config");
+    const incoming = parseSshConfig(text);
+    if (!incoming.length) {
+      void dialogs.alert("未在 ~/.ssh/config 中找到可导入的 Host 条目（通配符与 Match 块会跳过）。", "导入完成");
+      return;
+    }
+    const before = profiles.value.length;
+    profiles.value = mergeProfiles(profiles.value, incoming);
+    if (!persistProfiles()) { void dialogs.alert("主机资料写入失败，导入未保存。", "导入失败"); return; }
+    void dialogs.alert(`已从 SSH 配置导入 ${profiles.value.length - before} 条新主机资料；用户名与凭据仍需确认。`, "导入完成");
+  } catch (error) {
+    void dialogs.alert(`读取 SSH 配置失败：${String(error)}`, "导入失败");
+  } finally {
+    sshConfigImporting.value = false;
+  }
+}
 function profileEndpoint(host: string, port: number | string) {
   return `${host.trim().toLowerCase()}:${Number(port)}`;
 }
@@ -542,10 +643,158 @@ function currentProfileFingerprint() {
     ? profileFormFingerprint.value
     : undefined;
 }
+function parseSnippets(raw: string | null): CommandSnippet[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is CommandSnippet => {
+      if (!item || typeof item !== "object") return false;
+      const candidate = item as Partial<CommandSnippet>;
+      return typeof candidate.id === "string" && typeof candidate.label === "string"
+        && typeof candidate.command === "string" && candidate.command.trim().length > 0;
+    }).slice(0, 50);
+  } catch (error) {
+    console.error("读取命令片段失败：", error);
+    return [];
+  }
+}
+function persistSnippets() { storageSet(SNIPPETS_STORAGE_KEY, JSON.stringify(snippets.value)); }
+
+function fitVisibleTerminals() {
+  for (const id of visibleSessionIds.value) {
+    const runtime = terminalRuntimes.get(id);
+    const session = sessions.value.find((item) => item.id === id);
+    if (runtime && session) scheduleTerminalResize(session, runtime, 60);
+  }
+}
+function newLocalPane(): string | null {
+  const previous = activeSessionId.value;
+  startLocalSession();
+  const id = activeSessionId.value;
+  if (previous && previous !== id) activeSessionId.value = previous;
+  return id;
+}
+function setSplitMode(mode: SplitMode) {
+  if (mode === "none") { exitSplit(); return; }
+  const target = mode === "quad" ? 4 : 2;
+  const base = splitActive.value ? [...splitSessionIds.value] : (activeSessionId.value ? [activeSessionId.value] : []);
+  const panes = base.filter((id) => sessions.value.some((session) => session.id === id)).slice(0, target);
+  for (const session of sessions.value) {
+    if (panes.length >= target) break;
+    if (!panes.includes(session.id)) panes.push(session.id);
+  }
+  while (panes.length < target) {
+    const id = newLocalPane();
+    if (!id || panes.includes(id)) break;
+    panes.push(id);
+  }
+  if (panes.length < 2) return;
+  splitMode.value = mode;
+  splitSessionIds.value = panes;
+  splitPickerOpen.value = false;
+  void nextTick(() => fitVisibleTerminals());
+}
+function exitSplit() {
+  splitMode.value = "none";
+  splitSessionIds.value = [];
+  splitPickerOpen.value = false;
+  broadcastEnabled.value = false;
+  void nextTick(() => fitVisibleTerminals());
+}
+function addSplitPane(sessionId: string) {
+  if (!sessions.value.some((session) => session.id === sessionId)) return;
+  const mode: SplitMode = splitActive.value && splitMode.value !== "none" ? splitMode.value : "vertical";
+  const target = mode === "quad" ? 4 : 2;
+  const panes = splitActive.value ? [...splitSessionIds.value] : (activeSessionId.value ? [activeSessionId.value] : []);
+  if (panes.includes(sessionId)) {
+    activeSessionId.value = sessionId;
+    splitPickerOpen.value = false;
+    return;
+  }
+  if (panes.length >= target) panes[panes.length - 1] = sessionId;
+  else panes.push(sessionId);
+  splitMode.value = mode;
+  splitSessionIds.value = panes;
+  splitPickerOpen.value = false;
+  activeSessionId.value = sessionId;
+  void nextTick(() => fitVisibleTerminals());
+}
+function removeSplitPane(sessionId: string) {
+  if (!splitActive.value) return;
+  const panes = splitSessionIds.value.filter((id) => id !== sessionId);
+  if (panes.length < 2) { exitSplit(); return; }
+  splitSessionIds.value = panes;
+  if (splitMode.value === "quad" && panes.length <= 2) splitMode.value = "vertical";
+  if (activeSessionId.value === sessionId) activeSessionId.value = panes[0];
+  void nextTick(() => fitVisibleTerminals());
+}
+function toggleSplitPicker() {
+  if (splitPickerOpen.value) { splitPickerOpen.value = false; return; }
+  closeMenuPanels();
+  windowMenuOpen.value = false;
+  splitPickerOpen.value = true;
+}
+function openTerminalContextMenu(event: MouseEvent, sessionId: string) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeMenuPanels();
+  activeSessionId.value = sessionId;
+  const width = 214;
+  const height = 196;
+  contextMenu.value = {
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
+  };
+}
+function runContextMenuAction(mode: SplitMode) {
+  contextMenu.value = null;
+  if (mode === "none") exitSplit();
+  else setSplitMode(mode);
+}
+function toggleBroadcast() {
+  broadcastEnabled.value = !broadcastEnabled.value;
+}
+function broadcastInput(sourceId: string, data: string) {
+  for (const id of visibleSessionIds.value) {
+    if (id === sourceId) continue;
+    const runtime = terminalRuntimes.get(id);
+    if (!runtime || sessionStates[id] !== "connected") continue;
+    runtime.pendingInput += data;
+    if (!runtime.inputFlushTimer) runtime.inputFlushTimer = setTimeout(runtime.flushInput, 8);
+  }
+}
+function sendSnippet(snippet: CommandSnippet) {
+  const id = activeSessionId.value || visibleSessionIds.value[0];
+  if (!id) return;
+  const runtime = terminalRuntimes.get(id);
+  if (!runtime || sessionStates[id] !== "connected") return;
+  runtime.pendingInput += `${snippet.command}\r`;
+  runtime.flushInput();
+  if (broadcastEnabled.value && splitActive.value) broadcastInput(id, `${snippet.command}\r`);
+  splitPickerOpen.value = false;
+  runtime.terminal.focus();
+}
+function addSnippet() {
+  const command = snippetCommand.value.trim();
+  if (!command || snippets.value.length >= 50) return;
+  const label = snippetLabel.value.trim() || (command.length > 26 ? `${command.slice(0, 26)}…` : command);
+  snippets.value = [...snippets.value, { id: `snip-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`, label, command }];
+  persistSnippets();
+  snippetLabel.value = "";
+  snippetCommand.value = "";
+}
+function removeSnippet(id: string) {
+  snippets.value = snippets.value.filter((snippet) => snippet.id !== id);
+  persistSnippets();
+}
+
 function closeMenuPanels() {
   windowMenuOpen.value = false;
+  splitPickerOpen.value = false;
   settingsOpen.value = false;
   sessionsOpen.value = false;
+  contextMenu.value = null;
 }
 
 function toggleWindowMenu() {
@@ -578,6 +827,12 @@ function handleMenuAction(payload: string) {
     aboutOpen.value = true;
   } else if (payload === "open-sftp") {
     void openSftp();
+  } else if (payload === "toggle-split") {
+    closeMenuPanels();
+    setSplitMode(splitActive.value ? "none" : "vertical");
+  } else if (payload === "export-log") {
+    closeMenuPanels();
+    exportSessionLog();
   }
 }
 
@@ -769,6 +1024,7 @@ async function startLocalSessionFromMenu() {
 }
 
 function destroyTerminal(sessionId: string) {
+  sessionLogs.delete(sessionId);
   const runtime = terminalRuntimes.get(sessionId);
   if (!runtime) {
     terminalElements.delete(sessionId);
@@ -1044,7 +1300,7 @@ function createTerminal(session: TerminalSession, element: HTMLElement) {
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(element);
-  if (activeSessionId.value === session.id) fitAddon.fit();
+  if (visibleSessionIds.value.includes(session.id)) fitAddon.fit();
   const copySelectionToClipboard = (text: string) => {
     const copyText = isTauri() ? writeText(text) : navigator.clipboard.writeText(text);
     void copyText.catch((error: unknown) => console.error("复制终端选区失败：", error));
@@ -1102,11 +1358,17 @@ function createTerminal(session: TerminalSession, element: HTMLElement) {
       });
   };
   terminal.onData((data) => {
-    if (activeSessionId.value !== session.id || sessionStates[session.id] !== "connected") return;
+    if (!visibleSessionIds.value.includes(session.id) || sessionStates[session.id] !== "connected") return;
     runtime.pendingInput += data;
     if (!runtime.inputFlushTimer) runtime.inputFlushTimer = setTimeout(runtime.flushInput, 8);
+    // 广播开启时，把同一份输入同步到其它可见 pane，仍走各自的 flush 队列。
+    if (broadcastEnabled.value && splitActive.value) broadcastInput(session.id, data);
   });
-  const outputListener = listen<string>(`${session.kind}-output-${session.id}`, (event) => terminal.write(event.payload));
+  sessionLogs.set(session.id, new SessionLogBuffer());
+  const outputListener = listen<string>(`${session.kind}-output-${session.id}`, (event) => {
+    sessionLogs.get(session.id)?.append(event.payload);
+    terminal.write(event.payload);
+  });
   const endedListener = listen<string>(`${session.kind}-session-ended-${session.id}`, (event) => {
     markSessionDisconnected(session.id, event.payload);
   });
@@ -1149,12 +1411,13 @@ function createTerminal(session: TerminalSession, element: HTMLElement) {
 }
 
 function scheduleTerminalResize(session: TerminalSession, runtime: TerminalRuntime, delay = 0) {
-  if (activeSessionId.value !== session.id) return;
+  // 分屏时所有可见 pane 都要跟随容器尺寸变化，不再只认 activeSessionId。
+  if (!visibleSessionIds.value.includes(session.id)) return;
   runtime.fitAddon.fit();
   if (runtime.resizeTimer) clearTimeout(runtime.resizeTimer);
   runtime.resizeTimer = setTimeout(() => {
     runtime.resizeTimer = undefined;
-    if (!terminalRuntimes.has(session.id) || activeSessionId.value !== session.id || sessionStates[session.id] !== "connected") return;
+    if (!terminalRuntimes.has(session.id) || !visibleSessionIds.value.includes(session.id) || sessionStates[session.id] !== "connected") return;
     const size = { cols: runtime.terminal.cols, rows: runtime.terminal.rows };
     if (runtime.lastPtySize?.cols === size.cols && runtime.lastPtySize.rows === size.rows) return;
     runtime.lastPtySize = size;
@@ -1294,9 +1557,43 @@ function closeSftpPanel() {
   sftpOpen.value = false;
   sftpSessionId.value = null;
   sftpEntries.value = [];
+  sftpSelected.value = [];
   sftpError.value = "";
   sftpTransfer.value = "";
   sftpLoading.value = false;
+}
+function toggleSftpSelection(path: string) {
+  sftpSelected.value = sftpSelected.value.includes(path)
+    ? sftpSelected.value.filter((item) => item !== path)
+    : [...sftpSelected.value, path];
+}
+function toggleSelectAllSftp() {
+  sftpSelected.value = sftpSelected.value.length === sftpEntries.value.length
+    ? []
+    : sftpEntries.value.map((entry) => entry.path);
+}
+async function deleteSelectedSftp() {
+  const selected = sftpEntries.value.filter((entry) => sftpSelected.value.includes(entry.path));
+  if (!selected.length) return;
+  if (!await dialogs.confirm(`确定删除选中的 ${selected.length} 项吗？`, { title: "批量删除远程文件", danger: true, confirmLabel: "删除" })) return;
+  const sessionId = requireSftpSession();
+  if (!sessionId) return;
+  sftpLoading.value = true;
+  sftpError.value = "";
+  try {
+    for (const [index, entry] of selected.entries()) {
+      sftpTransfer.value = `删除中 ${index + 1}/${selected.length}：${entry.name}`;
+      await invoke("sftp_delete", { sessionId, path: entry.path });
+      if (sftpSessionId.value !== sessionId) return;
+    }
+    sftpSelected.value = [];
+    await refreshSftp();
+  } catch (error) {
+    sftpError.value = formatSftpError(error);
+  } finally {
+    sftpLoading.value = false;
+    sftpTransfer.value = "";
+  }
 }
 async function refreshSftp(path = sftpPath.value) {
   const sessionId = requireSftpSession();
@@ -1312,6 +1609,8 @@ async function refreshSftp(path = sftpPath.value) {
     if (sftpSessionId.value !== sessionId) return;
     sftpPath.value = result.path;
     sftpEntries.value = result.entries;
+    // 目录已变，旧的选择集不再对应当前列表。
+    sftpSelected.value = [];
   } catch (error) {
     if (sftpSessionId.value === sessionId) sftpError.value = formatSftpError(error);
   } finally {
@@ -1553,6 +1852,18 @@ async function closeSession(sessionId = activeSessionId.value) {
   if (!session) return;
   const index = sessions.value.findIndex((item) => item.id === sessionId);
   sessions.value = sessions.value.filter((item) => item.id !== sessionId);
+  // 关闭会话时把它从分屏里摘掉；不足两个 pane 就退回单栏，避免留下空格子。
+  if (splitSessionIds.value.includes(sessionId)) {
+    const panes = splitSessionIds.value.filter((id) => id !== sessionId);
+    if (panes.length < 2) {
+      splitMode.value = "none";
+      splitSessionIds.value = [];
+      broadcastEnabled.value = false;
+    } else {
+      splitSessionIds.value = panes;
+      if (splitMode.value === "quad" && panes.length <= 2) splitMode.value = "vertical";
+    }
+  }
   if (activeSessionId.value === sessionId) {
     activeSessionId.value = sessions.value[Math.max(0, index - 1)]?.id || sessions.value[0]?.id || null;
   }
@@ -1596,13 +1907,9 @@ watch([theme, fontFamily, fontSize, wallpaper, wallpaperTransparency], async ([n
       if (lastRow >= 0) runtime.terminal.refresh(0, lastRow);
     }
   }
-  for (const [sessionId, runtime] of terminalRuntimes) {
-    if (sessionId === activeSessionId.value) {
-      const session = sessions.value.find((item) => item.id === sessionId);
-      if (session) scheduleTerminalResize(session, runtime, 120);
-    }
-  }
+  void nextTick(() => fitVisibleTerminals());
 });
+watch([splitMode, splitSessionIds], () => { void nextTick(() => fitVisibleTerminals()); });
 watch(activeSessionId, async (sessionId) => {
   // SFTP 面板属于打开时的那个会话，切走后不再保留。
   if (sftpOpen.value && sftpSessionId.value !== sessionId) closeSftpPanel();
@@ -1704,6 +2011,7 @@ onUnmounted(() => {
               <div class="settings-actions">
                 <button class="secondary-button" type="button" @click="exportProfiles">导出资料</button>
                 <button class="secondary-button" type="button" @click="importInput?.click()">导入资料</button>
+                <button class="secondary-button" type="button" :disabled="!runtimeAvailable || sshConfigImporting" @click="importSshConfig">{{ sshConfigImporting ? "读取中…" : "导入 SSH 配置" }}</button>
                 <input ref="importInput" class="hidden-file-input" type="file" accept="application/json,.json" @change="importProfiles" />
               </div>
             </div>
@@ -1742,7 +2050,7 @@ onUnmounted(() => {
 
     <div class="app-body">
       <section class="main-panel">
-        <div v-if="showSessionStrip" class="session-strip" :class="{ 'app-titlebar': showWindowMenu }">
+        <div v-if="showSessionStrip" class="session-strip" :class="{ 'app-titlebar': showWindowMenu, 'no-sessions': sessions.length === 0 }">
           <div class="session-tabs">
             <div v-for="session in sessions" :key="session.id" class="session-tab" :class="{ 'session-tab-active': activeSessionId === session.id }" @click="activeSessionId = session.id">
               <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
@@ -1763,9 +2071,44 @@ onUnmounted(() => {
                 <button type="button" @click="handleMenuAction('open-local-terminal')"><TerminalSquare :size="14" />本机终端</button>
                 <button type="button" @click="handleMenuAction('add-session')"><Plus :size="14" />添加 SSH 主机</button>
                 <button type="button" @click="handleMenuAction('open-sftp')"><Folder :size="14" />SFTP 文件</button>
+                <button type="button" @click="handleMenuAction('toggle-split')"><Columns2 :size="14" />{{ splitActive ? "退出分屏" : "分屏显示" }}</button>
+                <button type="button" @click="handleMenuAction('export-log')"><Download :size="14" />导出会话日志</button>
                 <button type="button" @click="handleMenuAction('open-about')"><TerminalSquare :size="14" />关于 Apex Term</button>
                 <div class="window-menu-divider"></div>
                 <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
+              </div>
+            </div>
+            <div class="window-menu-wrap">
+              <button class="window-menu-button" type="button" title="分屏与命令片段" aria-label="分屏与命令片段" :aria-expanded="splitPickerOpen" @click.stop="toggleSplitPicker"><Columns2 :size="14" /></button>
+              <div v-if="splitPickerOpen" class="window-menu-dropdown split-picker-dropdown" @click.stop>
+                <div class="split-picker-heading">分屏布局</div>
+                <div class="split-mode-grid">
+                  <button type="button" :class="{ active: splitMode === 'vertical' }" @click="setSplitMode('vertical')"><Columns2 :size="14" />左右</button>
+                  <button type="button" :class="{ active: splitMode === 'horizontal' }" @click="setSplitMode('horizontal')"><Rows2 :size="14" />上下</button>
+                  <button type="button" :class="{ active: splitMode === 'quad' }" @click="setSplitMode('quad')"><LayoutGrid :size="14" />四宫格</button>
+                  <button type="button" :class="{ active: splitMode === 'none' }" @click="exitSplit"><X :size="14" />单栏</button>
+                </div>
+                <div class="window-menu-divider"></div>
+                <button class="split-toggle-row" type="button" :class="{ 'broadcast-on': broadcastEnabled }" @click="toggleBroadcast"><Radio :size="14" />广播输入 <span>{{ broadcastEnabled ? "开" : "关" }}</span></button>
+                <div v-if="splitCandidates.length" class="split-candidates">
+                  <div class="split-picker-heading">加入分屏的会话</div>
+                  <button v-for="candidate in splitCandidates" :key="candidate.id" type="button" @click="addSplitPane(candidate.id)"><TerminalSquare :size="13" /><span>{{ candidate.kind === "local" ? "本机" : (candidate.profile.name?.trim() || candidate.profile.host) }}</span></button>
+                </div>
+                <div class="window-menu-divider"></div>
+                <div class="split-picker-heading">命令片段 <span class="split-picker-count">{{ snippets.length }}</span></div>
+                <div v-if="snippets.length" class="snippet-list">
+                  <div v-for="snippet in snippets" :key="snippet.id" class="snippet-row">
+                    <button class="snippet-run" type="button" :title="snippet.command" @click="sendSnippet(snippet)"><span>{{ snippet.label }}</span><small>{{ snippet.command }}</small></button>
+                    <button class="snippet-delete" type="button" :aria-label="`删除 ${snippet.label}`" @click="removeSnippet(snippet.id)"><X :size="12" /></button>
+                  </div>
+                </div>
+                <p v-else class="split-picker-hint">保存常用命令，点击即发送到当前终端。</p>
+                <div class="snippet-form">
+                  <input v-model="snippetLabel" type="text" placeholder="名称（可选）" aria-label="片段名称" />
+                  <input v-model="snippetCommand" type="text" placeholder="命令，如 ls -la" aria-label="片段命令" @keydown.enter="addSnippet" />
+                  <button class="secondary-button" type="button" @click="addSnippet"><Plus :size="12" />添加</button>
+                </div>
+                <p class="split-picker-hint">快捷键：⌘/Ctrl+D 左右，⌘/Ctrl+Shift+H 上下，⌘/Ctrl+Shift+D 四宫格，⌘/Ctrl+Shift+B 广播。终端内右键也可切换分屏。</p>
               </div>
             </div>
           </div>
@@ -1776,26 +2119,36 @@ onUnmounted(() => {
           <button class="secondary-button" type="button" @click="retryActiveSession">重新连接</button>
           <button class="icon-button" type="button" aria-label="忽略提示" @click="disconnectReasons[activeSessionId || ''] = ''"><X :size="14" /></button>
         </div>
-        <div
-          v-for="session in sessions"
-          v-show="activeSessionId === session.id"
-          :key="session.id"
-          class="terminal-stage"
-          :class="[`terminal-${theme}`, { 'has-wallpaper': wallpaper }]"
-          :style="{
-            '--terminal-background': getTerminalBackgroundColor(theme),
-            '--wallpaper-image': wallpaper ? `url('${wallpaper}')` : 'none',
-            '--wallpaper-overlay-opacity': String((100 - wallpaperTransparency) / 100),
-          }"
-        >
-          <div :ref="(element) => setTerminalElement(session.id, element)" class="terminal-mount"></div>
+        <div class="terminal-grid" :class="[`split-${splitMode}`, { 'split-active': splitActive }]">
+          <div
+            v-for="session in sessions"
+            v-show="visibleSessionIds.includes(session.id)"
+            :key="session.id"
+            class="terminal-stage"
+            @contextmenu="openTerminalContextMenu($event, session.id)"
+            :class="[`terminal-${theme}`, { 'has-wallpaper': wallpaper, 'pane-focused': splitActive && activeSessionId === session.id }]"
+            :style="{
+              order: splitActive ? splitSessionIds.indexOf(session.id) : 0,
+              '--terminal-background': getTerminalBackgroundColor(theme),
+              '--wallpaper-image': wallpaper ? `url('${wallpaper}')` : 'none',
+              '--wallpaper-overlay-opacity': String((100 - wallpaperTransparency) / 100),
+            }"
+          >
+            <div v-if="splitActive" class="pane-header" @click="activeSessionId = session.id">
+              <span class="tab-live-dot" :class="sessionStates[session.id] || 'disconnected'"></span>
+              <span class="pane-title">{{ session.kind === "local" ? "本机" : (session.profile.name?.trim() || session.profile.host) }}</span>
+              <span v-if="broadcastEnabled" class="pane-broadcast"><Radio :size="11" />广播</span>
+              <button class="pane-close" type="button" title="移出分屏" aria-label="移出分屏" @click.stop="removeSplitPane(session.id)"><X :size="12" /></button>
+            </div>
+            <div :ref="(element) => setTerminalElement(session.id, element)" class="terminal-mount"></div>
+          </div>
         </div>
         <div v-if="sessions.length === 0" class="welcome-stage">
           <div class="welcome-content">
             <AppLogo :size="96" class="welcome-logo" />
             <div class="welcome-kicker"><span></span> SECURE SHELL, SIMPLIFIED</div>
-            <h2>连接到你的<br /><em>下一台主机。</em></h2>
-            <p v-if="runtimeAvailable">连接主机，在一个清爽的终端里开始工作。</p>
+            <h2>从本机出发，<br /><em>连接下一台主机。</em></h2>
+            <p v-if="runtimeAvailable">本机 Shell 与远程主机，都在同一个清爽的终端里。</p>
             <p v-else class="runtime-message">请通过 Tauri 桌面应用启动，以使用终端和 SSH。</p>
             <div class="welcome-actions">
               <button class="primary-button" type="button" :disabled="!runtimeAvailable" @click="openNewProfile"><Plus :size="17" /> 新建 SSH 连接</button>
@@ -1948,6 +2301,8 @@ onUnmounted(() => {
           <form class="sftp-path-form" @submit.prevent="refreshSftp(sftpPath)"><input v-model="sftpPath" aria-label="远程目录路径" /><button type="submit" title="打开目录"><ChevronDown class="sftp-open-icon" :size="14" /></button></form>
           <button class="sftp-tool-button" type="button" title="新建目录" @click="createSftpDirectory"><FolderPlus :size="16" /></button>
           <button class="sftp-tool-button" type="button" title="上传文件" :disabled="sftpLoading" @click="uploadInput?.click()"><Upload :size="16" /></button>
+          <button class="sftp-tool-button" type="button" :title="sftpSelected.length === sftpEntries.length && sftpEntries.length ? '取消全选' : '全选'" :disabled="!sftpEntries.length" @click="toggleSelectAllSftp"><Check :size="15" /></button>
+          <button v-if="sftpSelected.length" class="sftp-tool-button sftp-tool-danger" type="button" :title="`删除选中的 ${sftpSelected.length} 项`" @click="deleteSelectedSftp"><Trash2 :size="15" /></button>
           <button class="sftp-tool-button" type="button" title="刷新" :disabled="sftpLoading" @click="refreshSftp()"><RefreshCw :size="15" :class="{ spin: sftpLoading }" /></button>
           <button v-if="sftpLoading" class="sftp-tool-button" type="button" title="取消传输" @click="sftpCancelled = true"><X :size="15" /></button>
           <input ref="uploadInput" class="hidden-file-input" type="file" multiple @change="uploadSftpFile" />
@@ -1965,8 +2320,11 @@ onUnmounted(() => {
           @dragleave.prevent="sftpDragOver = false"
           @drop.prevent="handleSftpDrop"
         >
-          <button v-for="entry in sortedSftpEntries" :key="entry.path" class="sftp-entry" type="button" @click="entry.isDir ? refreshSftp(entry.path) : undefined">
-            <span class="sftp-entry-name"><Folder v-if="entry.isDir" :size="16" /><File v-else :size="16" /><span>{{ entry.name }}</span></span>
+          <button v-for="entry in sortedSftpEntries" :key="entry.path" class="sftp-entry" :class="{ 'sftp-selected': sftpSelected.includes(entry.path) }" type="button" @click="entry.isDir ? refreshSftp(entry.path) : undefined">
+            <span class="sftp-entry-name">
+              <input class="sftp-select-box" type="checkbox" :checked="sftpSelected.includes(entry.path)" :aria-label="`选择 ${entry.name}`" @click.stop @change="toggleSftpSelection(entry.path)" />
+              <Folder v-if="entry.isDir" :size="16" /><File v-else :size="16" /><span>{{ entry.name }}</span>
+            </span>
             <span class="sftp-entry-size">{{ entry.isDir ? "文件夹" : formatBytes(entry.size) }}</span>
             <span class="sftp-entry-modified">{{ entry.isDir ? "—" : formatModified(entry.modified) }}</span>
             <span class="sftp-entry-actions" @click.stop>
@@ -1979,8 +2337,24 @@ onUnmounted(() => {
           <div v-if="sftpLoading" class="sftp-empty">{{ sftpTransfer || "正在读取远程目录…" }}<span v-if="sftpRate"> · {{ sftpRate }}</span></div>
           <p v-if="sftpError" class="sftp-error">{{ sftpError }}</p>
         </div>
-        <footer class="sftp-footer">通过 SSH 加密传输 · 分块传输，支持拖拽、取消与排序<span v-if="sftpRate"> · {{ sftpRate }}</span></footer>
+        <footer class="sftp-footer">通过 SSH 加密传输 · 分块传输，支持多选、拖拽、取消与排序<span v-if="sftpSelected.length"> · 已选 {{ sftpSelected.length }} 项</span><span v-if="sftpRate"> · {{ sftpRate }}</span></footer>
       </section>
+    </div>
+    <div
+      v-if="contextMenu"
+      class="terminal-context-menu"
+      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+      role="menu"
+      @click.stop
+      @contextmenu.prevent.stop
+    >
+      <div class="context-menu-heading">分屏布局</div>
+      <button type="button" role="menuitem" @click="runContextMenuAction('vertical')"><Columns2 :size="14" />左右分屏<span class="context-shortcut">⌘/Ctrl+D</span></button>
+      <button type="button" role="menuitem" @click="runContextMenuAction('horizontal')"><Rows2 :size="14" />上下分屏<span class="context-shortcut">⌘/Ctrl+Shift+H</span></button>
+      <button type="button" role="menuitem" @click="runContextMenuAction('quad')"><LayoutGrid :size="14" />四宫格<span class="context-shortcut">⌘/Ctrl+Shift+D</span></button>
+      <button v-if="splitActive" type="button" role="menuitem" @click="runContextMenuAction('none')"><X :size="14" />退出分屏<span class="context-shortcut">单栏</span></button>
+      <div class="window-menu-divider"></div>
+      <button type="button" role="menuitem" :class="{ 'context-active': broadcastEnabled }" :disabled="!splitActive" @click="contextMenu = null; toggleBroadcast()"><Radio :size="14" />广播输入<span class="context-shortcut">⌘/Ctrl+Shift+B</span></button>
     </div>
     <AppDialog :visible="dialogVisible" :state="dialogState" @settle="dialogs.settle" />
   </main>
@@ -2114,6 +2488,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   scrollbar-width: none;
 }
 .session-tabs::-webkit-scrollbar { display: none; }
+.session-strip.no-sessions .session-tabs { display: none; }
 .session-tab {
   min-width: 92px;
   max-width: 230px;
@@ -2181,7 +2556,26 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .window-menu-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
 .window-menu-divider { height: 1px; margin: 5px 4px; background: var(--border); }
 
-/* ---------- 终端区域 ---------- */
+/* ---------- 终端区域 / 分屏 ---------- */
+.terminal-grid { flex: 1; min-height: 0; display: flex; }
+.terminal-grid.split-active { display: grid; gap: 8px; padding: 8px; }
+.terminal-grid.split-vertical { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); }
+.terminal-grid.split-horizontal { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+.terminal-grid.split-quad { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+.split-active .terminal-stage { margin: 0; min-height: 0; }
+.split-active .terminal-stage.pane-focused { border-color: var(--accent); }
+.split-active .terminal-mount { inset: 36px 10px 10px; }
+.pane-header {
+  position: absolute; z-index: 2; top: 0; left: 0; right: 0; height: 30px;
+  display: flex; align-items: center; gap: 7px; padding: 0 8px;
+  border-bottom: 1px solid var(--border); color: var(--text-soft);
+  background: var(--surface-muted); font-size: 10px; cursor: pointer; user-select: none;
+}
+.pane-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-broadcast { display: inline-flex; align-items: center; gap: 3px; padding: 2px 5px; border-radius: 5px; color: var(--accent); background: var(--accent-soft); font-size: 9px; }
+.pane-close { display: grid; place-items: center; width: 20px; height: 20px; border: 0; border-radius: 5px; color: var(--text-faint); background: transparent; }
+.pane-close:hover { color: var(--text); background: var(--surface); }
+
 .terminal-stage {
   position: relative;
   flex: 1;
@@ -2444,6 +2838,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .sftp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 12px 12px; }
 .sftp-entry { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text); text-align: left; background: transparent; }
 .sftp-entry:hover { background: var(--surface-muted); border-color: var(--border); }
+.sftp-entry.sftp-selected { background: var(--accent-soft); border-color: var(--accent); }
+.sftp-select-box { flex: 0 0 auto; width: 13px; height: 13px; margin-right: 1px; accent-color: var(--accent); cursor: pointer; }
+.sftp-tool-button.sftp-tool-danger:hover { color: var(--danger); background: var(--danger-soft); }
 .sftp-entry-name { display: flex; align-items: center; gap: 9px; min-width: 0; color: var(--accent); }
 .sftp-entry-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 11px; }
 .sftp-entry-size { color: var(--text-faint); font-family: var(--mono); font-size: 10px; }
@@ -2529,5 +2926,53 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 @media (max-width: 760px) {
   .sftp-columns, .sftp-entry { grid-template-columns: minmax(0,1fr) 60px 60px; gap: 4px; }
   .sftp-entry-modified, .sftp-columns .sftp-sort:nth-child(3) { display: none; }
+  .terminal-grid.split-vertical, .terminal-grid.split-quad { grid-template-columns: minmax(0,1fr); grid-template-rows: repeat(2, minmax(0,1fr)); }
 }
+
+/* ---------- 分屏面板 / 命令片段 ---------- */
+.split-picker-dropdown { width: 280px; max-height: min(460px, 70vh); overflow-y: auto; padding: 8px; }
+.split-picker-dropdown button { justify-content: flex-start; gap: 7px; }
+.split-picker-heading { padding: 4px 6px 7px; color: var(--text-faint); font-size: 9px; font-weight: 600; letter-spacing: .04em; }
+.split-picker-count { color: var(--accent); font-family: var(--mono); }
+.split-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.split-mode-grid button { min-height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; color: var(--text-soft); background: var(--surface); font-size: 10px; }
+.split-mode-grid button.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.split-toggle-row { display: flex; align-items: center; width: 100%; min-height: 30px; padding: 0 8px; border: 0; border-radius: 7px; color: var(--text-soft); background: transparent; font-size: 10px; }
+.split-toggle-row span { margin-left: auto; color: var(--text-faint); font-family: var(--mono); }
+.split-toggle-row.broadcast-on { color: var(--accent); background: var(--accent-soft); }
+.split-toggle-row.broadcast-on span { color: var(--accent); }
+.split-candidates { display: flex; flex-direction: column; }
+.split-candidates button { min-height: 28px; padding: 0 8px; border: 0; border-radius: 6px; color: var(--text-soft); background: transparent; font-size: 10px; }
+.split-candidates button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snippet-list { display: flex; flex-direction: column; gap: 3px; max-height: 150px; overflow-y: auto; }
+.snippet-row { display: flex; align-items: center; gap: 3px; }
+.snippet-run { flex: 1; min-width: 0; min-height: 30px; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
+.snippet-run span { display: block; overflow: hidden; color: var(--text-soft); text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.snippet-run small { display: block; overflow: hidden; color: var(--text-faint); text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 9px; }
+.snippet-run:hover { background: var(--surface-muted); }
+.snippet-delete { flex: 0 0 22px; display: grid; place-items: center; height: 22px; border: 0; border-radius: 5px; color: var(--text-faint); background: transparent; }
+.snippet-delete:hover { color: var(--danger, #d56767); background: var(--surface); }
+.snippet-form { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+.snippet-form input { width: 100%; min-height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); font-size: 10px; }
+.snippet-form .secondary-button { min-height: 28px; justify-content: center; font-size: 10px; }
+.split-picker-hint { margin: 6px 4px 0; color: var(--text-faint); font-size: 9px; line-height: 1.6; }
+
+/* ---------- 终端右键菜单 ---------- */
+.terminal-context-menu {
+  position: fixed; z-index: 45; width: 214px; padding: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--sidebar); box-shadow: var(--shadow-md);
+  animation: fade-up .14s ease-out both;
+}
+.terminal-context-menu button {
+  width: 100%; min-height: 34px;
+  display: flex; align-items: center; gap: 9px;
+  padding: 0 9px; border: 0; border-radius: var(--radius-sm);
+  color: var(--text-soft); background: transparent; font-size: 11px; text-align: left;
+}
+.terminal-context-menu button:hover:not(:disabled) { color: var(--text); background: var(--surface-muted); }
+.terminal-context-menu button.context-active { color: var(--accent); background: var(--accent-soft); }
+.terminal-context-menu button:disabled { opacity: .45; cursor: default; }
+.context-menu-heading { padding: 4px 6px 7px; color: var(--text-faint); font-size: 9px; font-weight: 600; letter-spacing: .04em; }
+.context-shortcut { margin-left: auto; color: var(--text-faint); font-family: var(--mono); font-size: 9px; white-space: nowrap; }
 </style>

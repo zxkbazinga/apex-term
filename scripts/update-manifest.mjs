@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 生成 Tauri updater 的静态更新清单 latest.json。
 //   collect  —— 构建机上收集更新包、签名与安装包，扁平化到待发布目录
-//   generate —— 发布机上汇总三平台信息，产出 Release 资产 latest.json
+//   generate —— 发布机上汇总各平台信息，产出 Release 资产 latest.json
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 

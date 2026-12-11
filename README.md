@@ -40,12 +40,17 @@
 - 使用 Command+R（macOS）或 Ctrl+R（Linux）重新连接/启动当前会话
 - SSH 主机连接测试，首次连接前核对服务器指纹
 - 系统原生 SFTP 菜单：连接 SSH 主机后可从系统菜单打开文件管理
-- SFTP 远程文件浏览、上传、下载、新建目录和删除，传输过程显示进度
+- SFTP 远程文件浏览、上传、下载、新建目录和删除，传输过程显示进度、速率与取消；支持拖拽上传、排序、修改时间列与多选批量删除
+- **分屏**：左右 / 上下 / 四宫格并排显示多个已打开会话，每个面板可单独聚焦或移出分屏；在终端内右键可直接选择布局。快捷键：⌘/Ctrl+D 左右分屏（再按一次退出）、⌘/Ctrl+Shift+H 上下分屏（再按一次退出）、⌘/Ctrl+Shift+D 四宫格
+- **广播输入**：分屏时把一次输入同步到所有面板（⌘/Ctrl+Shift+B），适合多台机器执行相同命令
+- **命令片段**：保存常用命令，点击即发送到当前终端（广播开启时同步发送），存放在本地存储
+- **会话日志**：从应用菜单导出当前会话的终端输出为 `.log`，自动剥离 ANSI 控制序列，内存缓冲有大小上限
+- **导入 SSH 配置**：设置 → 会话 → 「导入 SSH 配置」读取本机 `~/.ssh/config`，按 Host 别名导入 HostName / User / Port；跳过通配符与 Match 块，不读取私钥内容
 - 应用外观支持浅色、深色和跟随系统；终端区域主题（Homebrew、macOS 玻璃、Dracula、Nord、Solarized Dark、Monokai、午夜、浅色）独立于应用外观，并可设置字体和字号
-- 应用启动时自动检查 GitHub 最新正式版，有更新时可在关于窗口直接下载适用于当前系统的安装包到下载目录，并显示下载进度；下载完成后需手动运行安装包
+- 应用启动时自动检查更新，用内置公钥校验签名后安装更新包；更新清单由 `v*` tag 的发布工作流生成
 - 应用外观默认深色，桌面应用启动后全屏进入本机 Shell
 - macOS 默认使用 MesloLGS NF 字体并启用 256 色/真彩色终端环境，兼容 Powerlevel10k 提示符
-- 自适应终端尺寸
+- 自适应终端尺寸（分屏时每个面板独立适配）
 - 终端优先使用 WebGL GPU 渲染；不支持 GPU 或 WebGL 上下文丢失时自动回退到 CPU/DOM 渲染
 
 启动应用后默认打开本机 Shell。主机资料、应用外观、终端主题和字体设置保存在当前 WebView 的本地存储中；SSH 密码、私钥及私钥口令保存在系统凭据管理器，不写入主机资料。SFTP 需要在已连接的 SSH 终端页签上使用。
@@ -61,7 +66,7 @@ npm run tauri dev
 
 ## 发布
 
-GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。PR 与合并操作不会触发任何构建；推送 `v*` tag 才会触发三平台正式构建并创建 GitHub Release，产物包括 macOS DMG、Windows MSI/NSIS、Linux AppImage/DEB/RPM，以及更新包与 `.sig`。
+GitHub 是唯一代码仓库。日常开发在 `dev` 分支进行，通过 PR 合入受保护的 `main`。PR 与合并操作不会触发任何构建；推送 `v*` tag 才会触发四组构建任务并创建 GitHub Release：macOS Apple Silicon、macOS Intel、Windows x64、Linux x64。产物包括 macOS 双架构 DMG、Windows MSI/NSIS、Linux AppImage/DEB/RPM，以及更新包与 `.sig`。
 
 首个版本基准为 `0.1.0`。日常提交无需手动更新版本文件：正式构建时会从 tag 设置应用版本。
 
@@ -77,7 +82,7 @@ npm run release
 
 ## 自动更新
 
-桌面版通过 Tauri updater 插件读取 Release 中的 `latest.json` 更新清单，下载更新包后用内置公钥校验签名，验签通过才会安装。首次生成密钥对：
+桌面版通过 Tauri updater 插件读取 Release 中的 `latest.json` 更新清单，下载更新包后用内置公钥校验签名，验签通过才会安装；并开启 `requireSignedVersion`，要求签名中绑定的版本与清单声明的版本一致，避免版本号与更新包错配。首次生成密钥对：
 
 ```shell
 npm run tauri signer generate -- -w ~/.tauri/apex-term.key
@@ -90,11 +95,11 @@ npm run tauri signer generate -- -w ~/.tauri/apex-term.key
 | `TAURI_SIGNING_PRIVATE_KEY` | `~/.tauri/apex-term.key` 的完整文件内容 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
+推送 `v*` tag 后，构建工作流会为每个平台产出更新包与 `.sig`，并在发布 Release 时汇总生成 `latest.json`。macOS 同时在 Apple Silicon 与 Intel 两种 runner 上原生构建，`latest.json` 分别提供 `darwin-aarch64` 与 `darwin-x86_64` 两个平台条目，Intel Mac 也能正常收到自动更新；发布前会检查资产重名，避免不同架构的安装包互相覆盖。私钥一旦丢失或泄漏，需要重新生成密钥对并更新所有用户的公钥，请妥善保管。
 
 ## 安装
 
-从 Releases 下载对应平台的安装包即可。应用使用 macOS ad-hoc 签名，不需要 Apple Developer ID 证书。ad-hoc 签名不等于 Developer ID 签名或 Apple 公证；从浏览器下载并安装后，如果 Gatekeeper 仍阻止打开，可在系统终端执行以下命令移除隔离属性，然后重新打开应用。
+从 Releases 下载对应平台的安装包即可；macOS 提供 Apple Silicon（`aarch64`）与 Intel（`x64`）两个 DMG，按芯片选择。应用使用 macOS ad-hoc 签名，不需要 Apple Developer ID 证书。ad-hoc 签名不等于 Developer ID 签名或 Apple 公证；从浏览器下载并安装后，如果 Gatekeeper 仍阻止打开，可在系统终端执行以下命令移除隔离属性，然后重新打开应用。
 
 ```shell
 sudo xattr -dr com.apple.quarantine /Applications/ApexTerm.app
