@@ -2039,10 +2039,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --radius-lg: 18px;
   --mono: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f4f7f0 52%, #eaf0e6 100%);
-  --logo-bg: #2c7d54;
-  --logo-border: #1f6040;
-  --logo-ink: #ffffff;
-  --logo-accent: #9ae8b7;
+  --logo-bg: #e3f1e7;
+  --logo-ink: #1f4a31;
+  --logo-accent: #2c7d54;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -2076,9 +2075,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   --shadow-md: 0 16px 42px #0008;
   --shadow-lg: 0 32px 96px #000c, 0 8px 26px #0007;
   --welcome-bg: radial-gradient(ellipse at 50% 42%, #222a2a 0%, #171d1e 55%, #101516 100%);
-  --logo-bg: #0f1213;
-  --logo-border: #242b2d;
-  --logo-ink: #ffffff;
+  --logo-bg: #2c3836;
+  --logo-ink: #e8eeea;
   --logo-accent: #6fd39a;
   color-scheme: dark;
 }

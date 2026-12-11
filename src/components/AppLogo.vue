@@ -19,7 +19,7 @@ const props = withDefaults(defineProps<{ size?: number }>(), { size: 96 });
 
 <style scoped>
 .app-logo { display: block; flex: 0 0 auto; }
-.app-logo-bg { fill: var(--logo-bg, #0f1213); stroke: var(--logo-border, #242b2d); stroke-width: 16; }
+.app-logo-bg { fill: var(--logo-bg, #0f1213); }
 .app-logo-chevron { stroke: var(--logo-ink, #ffffff); }
 .app-logo-cursor { fill: var(--logo-accent, #6fd39a); }
 </style>
