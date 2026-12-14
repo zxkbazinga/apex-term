@@ -85,7 +85,7 @@ const SPLIT_PANE_LIMIT = 4;
 const SNIPPETS_STORAGE_KEY = "apex-command-snippets";
 const splitMode = ref<SplitMode>("none");
 const splitSessionIds = ref<string[]>([]);
-const splitPickerOpen = ref(false);
+const splitMenuOpen = ref(false);
 const contextMenu = ref<{ x: number; y: number } | null>(null);
 const broadcastEnabled = ref(false);
 const snippetLabel = ref("");
@@ -692,13 +692,13 @@ function setSplitMode(mode: SplitMode) {
   if (panes.length < 2) return;
   splitMode.value = mode;
   splitSessionIds.value = panes;
-  splitPickerOpen.value = false;
+  windowMenuOpen.value = false;
   void nextTick(() => fitVisibleTerminals());
 }
 function exitSplit() {
   splitMode.value = "none";
   splitSessionIds.value = [];
-  splitPickerOpen.value = false;
+  windowMenuOpen.value = false;
   broadcastEnabled.value = false;
   void nextTick(() => fitVisibleTerminals());
 }
@@ -709,14 +709,14 @@ function addSplitPane(sessionId: string) {
   const panes = splitActive.value ? [...splitSessionIds.value] : (activeSessionId.value ? [activeSessionId.value] : []);
   if (panes.includes(sessionId)) {
     activeSessionId.value = sessionId;
-    splitPickerOpen.value = false;
+    windowMenuOpen.value = false;
     return;
   }
   if (panes.length >= target) panes[panes.length - 1] = sessionId;
   else panes.push(sessionId);
   splitMode.value = mode;
   splitSessionIds.value = panes;
-  splitPickerOpen.value = false;
+  windowMenuOpen.value = false;
   activeSessionId.value = sessionId;
   void nextTick(() => fitVisibleTerminals());
 }
@@ -728,12 +728,6 @@ function removeSplitPane(sessionId: string) {
   if (splitMode.value === "quad" && panes.length <= 2) splitMode.value = "vertical";
   if (activeSessionId.value === sessionId) activeSessionId.value = panes[0];
   void nextTick(() => fitVisibleTerminals());
-}
-function toggleSplitPicker() {
-  if (splitPickerOpen.value) { splitPickerOpen.value = false; return; }
-  closeMenuPanels();
-  windowMenuOpen.value = false;
-  splitPickerOpen.value = true;
 }
 function openTerminalContextMenu(event: MouseEvent, sessionId: string) {
   event.preventDefault();
@@ -772,7 +766,7 @@ function sendSnippet(snippet: CommandSnippet) {
   runtime.pendingInput += `${snippet.command}\r`;
   runtime.flushInput();
   if (broadcastEnabled.value && splitActive.value) broadcastInput(id, `${snippet.command}\r`);
-  splitPickerOpen.value = false;
+  windowMenuOpen.value = false;
   runtime.terminal.focus();
 }
 function addSnippet() {
@@ -791,7 +785,7 @@ function removeSnippet(id: string) {
 
 function closeMenuPanels() {
   windowMenuOpen.value = false;
-  splitPickerOpen.value = false;
+  splitMenuOpen.value = false;
   settingsOpen.value = false;
   sessionsOpen.value = false;
   contextMenu.value = null;
@@ -804,6 +798,16 @@ function toggleWindowMenu() {
   }
   closeMenuPanels();
   windowMenuOpen.value = true;
+}
+
+async function toggleSplitMenu(event: MouseEvent) {
+  const item = event.currentTarget as HTMLElement | null;
+  splitMenuOpen.value = !splitMenuOpen.value;
+  if (!splitMenuOpen.value) return;
+  // 展开后菜单变为可滚动面板，直接把分屏入口滚到可视区顶部。
+  await nextTick();
+  const menu = item?.parentElement;
+  if (item && menu) menu.scrollTop = Math.max(0, item.offsetTop - 8);
 }
 
 function handleMenuAction(payload: string) {
@@ -2065,50 +2069,49 @@ onUnmounted(() => {
               <button class="window-menu-button" type="button" aria-label="打开应用菜单" :aria-expanded="windowMenuOpen" @click.stop="toggleWindowMenu">
                 <ChevronDown :size="14" />
               </button>
-              <div v-if="windowMenuOpen" class="window-menu-dropdown" @click.stop>
+              <div v-if="windowMenuOpen" class="window-menu-dropdown" :class="{ 'split-picker-dropdown': splitMenuOpen }" @click.stop>
                 <button type="button" @click="handleMenuAction('open-settings')"><Settings2 :size="14" />外观</button>
                 <button type="button" @click="handleMenuAction('manage-sessions')"><Server :size="14" />会话列表</button>
                 <button type="button" @click="handleMenuAction('open-local-terminal')"><TerminalSquare :size="14" />本机终端</button>
                 <button type="button" @click="handleMenuAction('add-session')"><Plus :size="14" />添加 SSH 主机</button>
                 <button type="button" @click="handleMenuAction('open-sftp')"><Folder :size="14" />SFTP 文件</button>
-                <button type="button" @click="handleMenuAction('toggle-split')"><Columns2 :size="14" />{{ splitActive ? "退出分屏" : "分屏显示" }}</button>
+                <button type="button" class="menu-expand-item" :class="{ 'menu-expanded': splitMenuOpen }" :aria-expanded="splitMenuOpen" @click="toggleSplitMenu"><Columns2 :size="14" />分屏与命令片段<ChevronDown :size="12" class="menu-expand-arrow" /></button>
+                <template v-if="splitMenuOpen">
+                  <div class="window-menu-divider"></div>
+                  <div class="split-picker-heading">分屏布局</div>
+                  <div class="split-mode-grid">
+                    <button type="button" :class="{ active: splitMode === 'vertical' }" @click="setSplitMode('vertical')"><Columns2 :size="14" />左右</button>
+                    <button type="button" :class="{ active: splitMode === 'horizontal' }" @click="setSplitMode('horizontal')"><Rows2 :size="14" />上下</button>
+                    <button type="button" :class="{ active: splitMode === 'quad' }" @click="setSplitMode('quad')"><LayoutGrid :size="14" />四宫格</button>
+                    <button type="button" :class="{ active: splitMode === 'none' }" @click="exitSplit"><X :size="14" />单栏</button>
+                  </div>
+                  <div class="window-menu-divider"></div>
+                  <button class="split-toggle-row" type="button" :class="{ 'broadcast-on': broadcastEnabled }" @click="toggleBroadcast"><Radio :size="14" />广播输入 <span>{{ broadcastEnabled ? "开" : "关" }}</span></button>
+                  <div v-if="splitCandidates.length" class="split-candidates">
+                    <div class="split-picker-heading">加入分屏的会话</div>
+                    <button v-for="candidate in splitCandidates" :key="candidate.id" type="button" @click="addSplitPane(candidate.id)"><TerminalSquare :size="13" /><span>{{ candidate.kind === "local" ? "本机" : (candidate.profile.name?.trim() || candidate.profile.host) }}</span></button>
+                  </div>
+                  <div class="window-menu-divider"></div>
+                  <div class="split-picker-heading">命令片段 <span class="split-picker-count">{{ snippets.length }}</span></div>
+                  <div v-if="snippets.length" class="snippet-list">
+                    <div v-for="snippet in snippets" :key="snippet.id" class="snippet-row">
+                      <button class="snippet-run" type="button" :title="snippet.command" @click="sendSnippet(snippet)"><span>{{ snippet.label }}</span><small>{{ snippet.command }}</small></button>
+                      <button class="snippet-delete" type="button" :aria-label="`删除 ${snippet.label}`" @click="removeSnippet(snippet.id)"><X :size="12" /></button>
+                    </div>
+                  </div>
+                  <p v-else class="split-picker-hint">保存常用命令，点击即发送到当前终端。</p>
+                  <div class="snippet-form">
+                    <input v-model="snippetLabel" type="text" placeholder="名称（可选）" aria-label="片段名称" />
+                    <input v-model="snippetCommand" type="text" placeholder="命令，如 ls -la" aria-label="片段命令" @keydown.enter="addSnippet" />
+                    <button class="secondary-button" type="button" @click="addSnippet"><Plus :size="12" />添加</button>
+                  </div>
+                  <p class="split-picker-hint">快捷键：⌘/Ctrl+D 左右，⌘/Ctrl+Shift+H 上下，⌘/Ctrl+Shift+D 四宫格，⌘/Ctrl+Shift+B 广播。终端内右键也可切换分屏。</p>
+                </template>
+                <div class="window-menu-divider"></div>
                 <button type="button" @click="handleMenuAction('export-log')"><Download :size="14" />导出会话日志</button>
                 <button type="button" @click="handleMenuAction('open-about')"><TerminalSquare :size="14" />关于 Apex Term</button>
                 <div class="window-menu-divider"></div>
                 <button type="button" @click="exitApplication"><X :size="14" />退出 ApexTerm</button>
-              </div>
-            </div>
-            <div class="window-menu-wrap">
-              <button class="window-menu-button" type="button" title="分屏与命令片段" aria-label="分屏与命令片段" :aria-expanded="splitPickerOpen" @click.stop="toggleSplitPicker"><Columns2 :size="14" /></button>
-              <div v-if="splitPickerOpen" class="window-menu-dropdown split-picker-dropdown" @click.stop>
-                <div class="split-picker-heading">分屏布局</div>
-                <div class="split-mode-grid">
-                  <button type="button" :class="{ active: splitMode === 'vertical' }" @click="setSplitMode('vertical')"><Columns2 :size="14" />左右</button>
-                  <button type="button" :class="{ active: splitMode === 'horizontal' }" @click="setSplitMode('horizontal')"><Rows2 :size="14" />上下</button>
-                  <button type="button" :class="{ active: splitMode === 'quad' }" @click="setSplitMode('quad')"><LayoutGrid :size="14" />四宫格</button>
-                  <button type="button" :class="{ active: splitMode === 'none' }" @click="exitSplit"><X :size="14" />单栏</button>
-                </div>
-                <div class="window-menu-divider"></div>
-                <button class="split-toggle-row" type="button" :class="{ 'broadcast-on': broadcastEnabled }" @click="toggleBroadcast"><Radio :size="14" />广播输入 <span>{{ broadcastEnabled ? "开" : "关" }}</span></button>
-                <div v-if="splitCandidates.length" class="split-candidates">
-                  <div class="split-picker-heading">加入分屏的会话</div>
-                  <button v-for="candidate in splitCandidates" :key="candidate.id" type="button" @click="addSplitPane(candidate.id)"><TerminalSquare :size="13" /><span>{{ candidate.kind === "local" ? "本机" : (candidate.profile.name?.trim() || candidate.profile.host) }}</span></button>
-                </div>
-                <div class="window-menu-divider"></div>
-                <div class="split-picker-heading">命令片段 <span class="split-picker-count">{{ snippets.length }}</span></div>
-                <div v-if="snippets.length" class="snippet-list">
-                  <div v-for="snippet in snippets" :key="snippet.id" class="snippet-row">
-                    <button class="snippet-run" type="button" :title="snippet.command" @click="sendSnippet(snippet)"><span>{{ snippet.label }}</span><small>{{ snippet.command }}</small></button>
-                    <button class="snippet-delete" type="button" :aria-label="`删除 ${snippet.label}`" @click="removeSnippet(snippet.id)"><X :size="12" /></button>
-                  </div>
-                </div>
-                <p v-else class="split-picker-hint">保存常用命令，点击即发送到当前终端。</p>
-                <div class="snippet-form">
-                  <input v-model="snippetLabel" type="text" placeholder="名称（可选）" aria-label="片段名称" />
-                  <input v-model="snippetCommand" type="text" placeholder="命令，如 ls -la" aria-label="片段命令" @keydown.enter="addSnippet" />
-                  <button class="secondary-button" type="button" @click="addSnippet"><Plus :size="12" />添加</button>
-                </div>
-                <p class="split-picker-hint">快捷键：⌘/Ctrl+D 左右，⌘/Ctrl+Shift+H 上下，⌘/Ctrl+Shift+D 四宫格，⌘/Ctrl+Shift+B 广播。终端内右键也可切换分屏。</p>
               </div>
             </div>
           </div>
@@ -2119,7 +2122,7 @@ onUnmounted(() => {
           <button class="secondary-button" type="button" @click="retryActiveSession">重新连接</button>
           <button class="icon-button" type="button" aria-label="忽略提示" @click="disconnectReasons[activeSessionId || ''] = ''"><X :size="14" /></button>
         </div>
-        <div class="terminal-grid" :class="[`split-${splitMode}`, { 'split-active': splitActive }]">
+        <div class="terminal-grid" :class="[`split-${splitMode}`, { 'split-active': splitActive, 'no-sessions': sessions.length === 0 }]">
           <div
             v-for="session in sessions"
             v-show="visibleSessionIds.includes(session.id)"
@@ -2555,9 +2558,14 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .window-menu-dropdown button:hover { color: var(--text); background: var(--surface-muted); }
 .window-menu-divider { height: 1px; margin: 5px 4px; background: var(--border); }
+.window-menu-dropdown .menu-expand-arrow { margin-left: auto; color: var(--text-faint); transition: transform .15s ease; }
+.window-menu-dropdown .menu-expand-item.menu-expanded { color: var(--accent); background: var(--accent-soft); }
+.window-menu-dropdown .menu-expand-item.menu-expanded .menu-expand-arrow { transform: rotate(180deg); }
 
 /* ---------- 终端区域 / 分屏 ---------- */
 .terminal-grid { flex: 1; min-height: 0; display: flex; }
+/* 无会话时终端区不再占一半高度，避免欢迎页整体被挤到下半屏 */
+.terminal-grid.no-sessions { display: none; }
 .terminal-grid.split-active { display: grid; gap: 8px; padding: 8px; }
 .terminal-grid.split-vertical { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); }
 .terminal-grid.split-horizontal { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
